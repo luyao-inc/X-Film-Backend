@@ -3,6 +3,7 @@ import { resolve } from 'node:path';
 import { config } from '../config.ts';
 import { hashPassword, id, now } from '../lib/crypto.ts';
 import { closeDb, exec, query } from './pool.ts';
+import { seedCommunity } from './seed-community.ts';
 
 const SEED_MODELS = [
   { verb: 'tts', provider: 'elevenlabs', model_id: 'eleven_v4', name: 'ElevenLabs Eleven v4', rate: 2, clones: 'also' as const },
@@ -50,6 +51,13 @@ export async function migrate() {
        ON CONFLICT (provider) DO UPDATE SET api_key = EXCLUDED.api_key, updated_at = EXCLUDED.updated_at`,
       [id('pkey'), config.elevenLabsKey, now()],
     );
+  }
+
+  // First boot: copy OpenFilm's shared community catalog so desktop Discover works offline/local.
+  try {
+    await seedCommunity({ force: false });
+  } catch (e) {
+    console.warn(`[migrate] community catalog seed skipped: ${(e as Error).message}`);
   }
 }
 

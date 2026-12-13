@@ -228,3 +228,12 @@ CREATE TABLE IF NOT EXISTS community_reports (
   status TEXT NOT NULL DEFAULT 'open',
   created_at BIGINT NOT NULL
 );
+
+-- Shared community catalog mirrored from OpenFilm (plugins/skills/examples/tutorials/…).
+-- Desktop reads GET /v1/community/index and /v1/community/stats from this blob.
+CREATE TABLE IF NOT EXISTS community_catalog (
+  id TEXT PRIMARY KEY,
+  payload JSONB NOT NULL,
+  source TEXT NOT NULL DEFAULT 'openfilm.dev',
+  updated_at BIGINT NOT NULL
+);

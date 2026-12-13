@@ -7,6 +7,124 @@ import { optionalMember, requireApiKey } from '../auth/middleware.ts';
 export const communityRoutes = new Hono();
 
 const NAME_RE = /^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$/i;
+const MIRROR = (process.env.OPENFILM_COMMUNITY_MIRROR || 'https://openfilm.dev').replace(/\/+$/, '');
+
+async function catalogPayload(id: string) {
+  const res = await query<{ payload: unknown }>(
+    `SELECT payload FROM community_catalog WHERE id = $1`,
+    [id],
+  );
+  return res.rows[0]?.payload ?? null;
+}
+
+/** Desktop Discover: plugins, skills, examples, tutorials, featured shelves. */
+communityRoutes.get('/v1/community/index', async (c) => {
+  const payload = await catalogPayload('index');
+  if (!payload || typeof payload !== 'object') {
+    throw new HttpError(503, 'Community index is not seeded yet');
+  }
+  return c.json(payload);
+});
+
+communityRoutes.get('/v1/community/stats', async (c) => {
+  const payload = await catalogPayload('stats');
+  if (!payload || typeof payload !== 'object') {
+    return c.json({ stats: {}, updated: new Date().toISOString() });
+  }
+  return c.json(payload);
+});
+
+/**
+ * Skill/plugin file manifests still live on OpenFilm's blob host.
+ * Proxy so a desktop pointed at local FilmGo can install catalog entries.
+ */
+communityRoutes.get('/v1/community/skills/:owner/:name', async (c) => {
+  const owner = c.req.param('owner');
+  const name = c.req.param('name');
+  const version = c.req.query('version');
+  const qs = version ? `?version=${encodeURIComponent(version)}` : '';
+  const url = `${MIRROR}/v1/community/skills/${encodeURIComponent(owner)}/${encodeURIComponent(name)}${qs}`;
+  const res = await fetch(url, {
+    headers: { accept: 'application/json' },
+    signal: AbortSignal.timeout(60_000),
+  });
+  const body = await res.text();
+  return new Response(body, {
+    status: res.status,
+    headers: { 'content-type': res.headers.get('content-type') || 'application/json' },
+  });
+});
+
+communityRoutes.get('/v1/community/versions', async (c) => {
+  const entry = c.req.query('entry');
+  if (!entry) throw new HttpError(400, 'entry required');
+  const url = `${MIRROR}/v1/community/versions?entry=${encodeURIComponent(entry)}`;
+  const res = await fetch(url, {
+    headers: { accept: 'application/json' },
+    signal: AbortSignal.timeout(15_000),
+  });
+  const body = await res.text();
+  return new Response(body, {
+    status: res.status,
+    headers: { 'content-type': res.headers.get('content-type') || 'application/json' },
+  });
+});
+
+/**
+ * Film posters / tutorial covers: OpenFilm answers with a short-lived 302 to the CDN.
+ * Desktop builds these URLs against the local API (`hostedAddress`), so we mirror the hop.
+ */
+async function mirrorRedirect(path: string) {
+  const res = await fetch(`${MIRROR}${path}`, {
+    redirect: 'manual',
+    signal: AbortSignal.timeout(30_000),
+  });
+  const location = res.headers.get('location');
+  if (res.status >= 300 && res.status < 400 && location) {
+    return new Response(null, { status: res.status, headers: { location } });
+  }
+  const body = await res.arrayBuffer();
+  return new Response(body, {
+    status: res.status,
+    headers: {
+      'content-type': res.headers.get('content-type') || 'application/octet-stream',
+      ...(res.headers.get('cache-control') ? { 'cache-control': res.headers.get('cache-control')! } : {}),
+    },
+  });
+}
+
+async function mirrorJson(path: string, timeoutMs = 60_000) {
+  const res = await fetch(`${MIRROR}${path}`, {
+    headers: { accept: 'application/json' },
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+  const body = await res.text();
+  return new Response(body, {
+    status: res.status,
+    headers: { 'content-type': res.headers.get('content-type') || 'application/json' },
+  });
+}
+
+communityRoutes.get('/v1/community/films/:owner/:name/poster', async (c) => {
+  const { owner, name } = c.req.param();
+  return mirrorRedirect(`/v1/community/films/${encodeURIComponent(owner)}/${encodeURIComponent(name)}/poster`);
+});
+
+communityRoutes.get('/v1/community/films/:owner/:name', async (c) => {
+  const { owner, name } = c.req.param();
+  return mirrorJson(`/v1/community/films/${encodeURIComponent(owner)}/${encodeURIComponent(name)}`);
+});
+
+communityRoutes.get('/v1/community/tutorials/:owner/:name/cover', async (c) => {
+  const { owner, name } = c.req.param();
+  return mirrorRedirect(`/v1/community/tutorials/${encodeURIComponent(owner)}/${encodeURIComponent(name)}/cover`);
+});
+
+communityRoutes.get('/v1/community/tutorials/:owner/:name', async (c) => {
+  const { owner, name } = c.req.param();
+  const qs = new URL(c.req.url).search;
+  return mirrorJson(`/v1/community/tutorials/${encodeURIComponent(owner)}/${encodeURIComponent(name)}${qs}`);
+});
 
 function normalizeName(raw: string) {
   return String(raw || '').trim().toLowerCase();

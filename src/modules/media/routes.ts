@@ -17,9 +17,12 @@ mediaRoutes.get('/v1/media/models', async (c) => {
     name: string;
     clones: string | null;
     dialogue: boolean;
+    billing: string;
+    credit_rate: string;
     spec: unknown;
   }>(
-    `SELECT verb, provider, model_id, name, clones, dialogue, spec
+    `SELECT verb, provider, model_id, name, clones, dialogue, billing,
+            credit_rate::text AS credit_rate, spec
      FROM model_catalog WHERE enabled = TRUE ORDER BY sort_order, name`,
   );
   const models: Record<string, Array<Record<string, unknown>>> = {};
@@ -27,6 +30,9 @@ mediaRoutes.get('/v1/media/models', async (c) => {
     const entry: Record<string, unknown> = {
       id: `${row.provider}/${row.model_id}`,
       name: row.name,
+      provider: row.provider,
+      billing: row.billing,
+      creditRate: Number(row.credit_rate),
     };
     if (row.clones) entry.clones = row.clones;
     if (row.dialogue) entry.dialogue = true;
