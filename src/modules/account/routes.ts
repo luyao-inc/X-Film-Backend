@@ -273,6 +273,11 @@ accountRoutes.get('/api/account/usage', requireMember, async (c) => {
   }
 });
 
+/* Desktop openfilm-agent reads `body.data` (OpenAI-style), not `body.models`. */
 accountRoutes.get('/v1/agent/models', requireApiKey, async (c) => {
-  return c.json({ models: [{ id: 'filmgo/default', name: 'xfilm Default' }] });
+  const data = [
+    { id: 'xfilm/default', name: 'xfilm Default', context_length: 128_000 },
+  ];
+  return c.json({ default: data[0]!.id, data });
 });
+

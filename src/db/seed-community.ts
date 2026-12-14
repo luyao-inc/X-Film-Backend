@@ -255,15 +255,26 @@ async function upsertEntry(opts: {
   if (kind === 'collection' && Array.isArray(rewritten.films)) {
     rewritten.films = rewritten.films.map((ref) => (typeof ref === 'string' ? rewriteEntryRef(ref, handle) : ref));
   }
-  if (kind === 'tutorial') {
-    for (const key of ['title', 'description', 'summary', 'about'] as const) {
-      if (typeof rewritten[key] === 'string') rewritten[key] = rewriteBrandText(String(rewritten[key]));
+  /* titles / blurbs for every kind (films used “openflim AI动画…”, tutorials said OpenFilm, …) */
+  for (const key of ['title', 'description', 'summary', 'about'] as const) {
+    if (typeof rewritten[key] === 'string') rewritten[key] = rewriteBrandText(String(rewritten[key]));
+  }
+  if (rewritten.words && typeof rewritten.words === 'object' && !Array.isArray(rewritten.words)) {
+    const words = { ...(rewritten.words as Record<string, unknown>) };
+    for (const [lang, bag] of Object.entries(words)) {
+      if (!bag || typeof bag !== 'object' || Array.isArray(bag)) continue;
+      const next = { ...(bag as Record<string, unknown>) };
+      for (const field of ['title', 'description', 'summary', 'about'] as const) {
+        if (typeof next[field] === 'string') next[field] = rewriteBrandText(String(next[field]));
+      }
+      words[lang] = next;
     }
+    rewritten.words = words;
   }
 
   const entryId = `cent_${kind}_${sourceSlug}`.replace(/[^a-z0-9_]/gi, '_').slice(0, 80);
-  const title = String(rewritten.title || sourceSlug);
-  const summary = String(rewritten.description || rewritten.summary || '');
+  const title = rewriteBrandText(String(rewritten.title || sourceSlug));
+  const summary = rewriteBrandText(String(rewritten.description || rewritten.summary || ''));
 
   await query(
     `INSERT INTO community_entries

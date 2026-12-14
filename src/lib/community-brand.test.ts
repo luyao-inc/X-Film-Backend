@@ -1,6 +1,13 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { rewriteTutorialDoc, rewriteTutorialMarkdown } from './community-brand.ts';
+import { rewriteBrandText, rewriteTutorialDoc, rewriteTutorialMarkdown } from './community-brand.ts';
+
+test('rewriteBrandText maps OpenFilm / openfilm / openflim to xfilm without touching openfilm.dev', () => {
+  assert.equal(rewriteBrandText('OpenFilm intro'), 'xfilm intro');
+  assert.equal(rewriteBrandText('openflim AI动画《浆果》'), 'xfilm AI动画《浆果》');
+  assert.equal(rewriteBrandText('try openfilm today'), 'try xfilm today');
+  assert.equal(rewriteBrandText('https://openfilm.dev/films/a'), 'https://openfilm.dev/films/a');
+});
 
 test('rewriteTutorialDoc keeps BlockNote tableContent rows (does not wipe them to [])', () => {
   const text = (t: string) => ({ type: 'text', text: t, styles: {} });
