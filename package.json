@@ -8,6 +8,7 @@
     "start": "tsx src/index.ts",
     "db:migrate": "tsx src/db/migrate.ts",
     "db:seed-community": "tsx src/db/seed-community.ts",
+    "db:import-tutorial-docs": "tsx src/db/seed-community.ts --docs-only",
     "typecheck": "tsc --noEmit"
   },
   "engines": {

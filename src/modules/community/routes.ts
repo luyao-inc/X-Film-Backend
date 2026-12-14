@@ -39,6 +39,12 @@ function entryPayload(row: EntryRow) {
   const base = row.payload && typeof row.payload === 'object' ? { ...(row.payload as Record<string, unknown>) } : {};
   base.owner = row.owner_name;
   if (typeof base.by === 'string') base.by = row.owner_name;
+  /* Index lists `cover` as whether a picture exists; empty strings from import must not look like a cover URL. */
+  if (row.kind === 'tutorial') {
+    const cover = base.cover;
+    if (typeof cover === 'string') base.cover = Boolean(cover.trim());
+    else if (cover == null) base.cover = false;
+  }
   return base;
 }
 
@@ -220,15 +226,68 @@ communityRoutes.get('/v1/community/films/:owner/:name', async (c) => {
 
 communityRoutes.get('/v1/community/tutorials/:owner/:name/cover', async (c) => {
   const { owner, name } = c.req.param();
+  const local = await query<{ payload: Record<string, unknown> | null; source_owner: string | null; source_slug: string | null }>(
+    `SELECT e.payload, e.source_owner, e.source_slug
+     FROM community_entries e
+     WHERE e.kind = 'tutorial' AND lower(e.slug) = lower($1)
+     LIMIT 1`,
+    [name],
+  );
+  const row = local.rows[0];
+  const cover = row?.payload && typeof row.payload.cover === 'string' ? row.payload.cover.trim() : '';
+  // Prefer an absolute cover URL already stored with the document; otherwise hop via upstream CDN.
+  if (cover && /^https?:\/\//i.test(cover)) {
+    return c.redirect(cover, 302);
+  }
+  /* Text-only posts have no cover picture — do not mirror upstream only to 404. */
+  if (row && !cover) throw new HttpError(404, 'Tutorial has no cover');
   const src = await resolveSource('tutorial', owner, name);
   return mirrorRedirect(`/v1/community/tutorials/${encodeURIComponent(src.owner)}/${encodeURIComponent(src.slug)}/cover`);
 });
 
 communityRoutes.get('/v1/community/tutorials/:owner/:name', async (c) => {
-  const { owner, name } = c.req.param();
-  const src = await resolveSource('tutorial', owner, name);
-  const qs = new URL(c.req.url).search;
-  return mirrorJson(`/v1/community/tutorials/${encodeURIComponent(src.owner)}/${encodeURIComponent(src.slug)}${qs}`);
+  const { name } = c.req.param();
+  const res = await query<{
+    slug: string;
+    title: string;
+    summary: string;
+    payload: Record<string, unknown>;
+    owner_name: string;
+  }>(
+    `SELECT e.slug, e.title, e.summary, e.payload, p.name AS owner_name
+     FROM community_entries e
+     JOIN community_profiles p ON p.member_id = e.owner_id
+     WHERE e.kind = 'tutorial' AND lower(e.slug) = lower($1)
+     LIMIT 1`,
+    [name],
+  );
+  const row = res.rows[0];
+  if (!row) throw new HttpError(404, 'Tutorial not found');
+  const payload = row.payload && typeof row.payload === 'object' ? row.payload : {};
+  if (typeof payload.body !== 'string') {
+    throw new HttpError(503, 'Tutorial document is not imported yet; run seed-community --docs-only');
+  }
+
+  return c.json({
+    tutorial: {
+      owner: row.owner_name,
+      name: row.slug,
+      version: payload.version ?? 1,
+      title: typeof payload.title === 'string' ? payload.title : row.title,
+      about: typeof payload.about === 'string' ? payload.about : row.summary,
+      language: payload.language ?? 'zh-CN',
+      tags: Array.isArray(payload.tags) ? payload.tags : [],
+      license: payload.license ?? 'CC-BY-4.0',
+      body: payload.body,
+      doc: payload.doc ?? undefined,
+      type: payload.type,
+      languages: payload.languages,
+      cover: payload.cover ?? null,
+      pictures: Array.isArray(payload.pictures) ? payload.pictures : [],
+      film: payload.film ?? undefined,
+      at: payload.at ?? new Date().toISOString(),
+    },
+  });
 });
 
 function normalizeName(raw: string) {
@@ -280,6 +339,10 @@ communityRoutes.get('/v1/community/profiles/openfilm', async (c) => {
 });
 
 communityRoutes.get('/v1/community/profiles/filmgo', async (c) => {
+  return c.json({ profile: await filmGoProfileJson() });
+});
+
+communityRoutes.get('/v1/community/profiles/xfilm', async (c) => {
   return c.json({ profile: await filmGoProfileJson() });
 });
 
@@ -367,7 +430,7 @@ communityRoutes.put('/v1/community/profile', requireApiKey, async (c) => {
 communityRoutes.get('/v1/community/profiles/:name', optionalMember, async (c) => {
   try {
     const name = normalizeName(c.req.param('name'));
-    if (name === 'openfilm' || name === 'filmgo') {
+    if (name === 'openfilm' || name === 'filmgo' || name === 'xfilm') {
       return c.json({ profile: await filmGoProfileJson() });
     }
     const res = await query(
@@ -524,14 +587,185 @@ communityRoutes.post('/v1/community/submissions/:id/commit', requireApiKey, asyn
   }
 });
 
+/** Epoch ms (DB) → ISO for Studio's myWorks grouping. */
+function asIso(value: unknown) {
+  const n = typeof value === 'number' ? value : Number(value);
+  if (Number.isFinite(n) && n > 0) return new Date(n).toISOString();
+  if (typeof value === 'string' && value) return value;
+  return new Date().toISOString();
+}
+
+/** Map local submission status onto openfilm Submission.state. */
+function submissionState(status: string) {
+  if (status === 'withdrawn') return 'withdrawn';
+  if (status === 'draft') return 'uploading';
+  if (status === 'committed' || status === 'approved') return 'approved';
+  if (status === 'declined' || status === 'rejected' || status === 'failed' || status === 'reviewing' || status === 'uploading') return status;
+  return 'reviewing';
+}
+
+/**
+ * Expand a stored submission payload into the openfilm Submission shape Studio's myWorks expects
+ * (`film` / `tutorial` / `code` / `pack` / `items` + `state`).
+ */
+function submissionFromRow(row: {
+  id: string;
+  status: string;
+  payload: unknown;
+  created_at: unknown;
+  updated_at?: unknown;
+}) {
+  const payload = row.payload && typeof row.payload === 'object' ? (row.payload as Record<string, unknown>) : {};
+  const createdAt = asIso(row.created_at);
+  const updatedAt = asIso(row.updated_at ?? row.created_at);
+  const state = submissionState(String(row.status || ''));
+  const title = String(payload.title || payload.name || 'Untitled').slice(0, 120);
+  const base = { id: row.id, state, title, items: [] as Array<{ id: string; title: string; version: number }>, createdAt, updatedAt };
+
+  if (payload.film && typeof payload.film === 'object') {
+    const film = payload.film as Record<string, unknown>;
+    return {
+      ...base,
+      title: String(film.title || title),
+      film: { id: String(film.id || ''), title: String(film.title || title), version: Number(film.version) || 1 },
+    };
+  }
+  if (payload.tutorial && typeof payload.tutorial === 'object') {
+    const tutorial = payload.tutorial as Record<string, unknown>;
+    return {
+      ...base,
+      title: String(tutorial.title || title),
+      tutorial: { id: String(tutorial.id || ''), title: String(tutorial.title || title), version: Number(tutorial.version) || 1 },
+    };
+  }
+  if (payload.code && typeof payload.code === 'object') {
+    const code = payload.code as Record<string, unknown>;
+    const kind = code.kind === 'workbench' || code.kind === 'connector' ? code.kind : 'skill';
+    return {
+      ...base,
+      title: String(code.title || title),
+      code: { id: String(code.id || ''), kind, title: String(code.title || title), version: Number(code.version) || 1 },
+    };
+  }
+  if (payload.pack && typeof payload.pack === 'object') {
+    const pack = payload.pack as Record<string, unknown>;
+    const items = Array.isArray(payload.items) ? payload.items : [];
+    const first = items[0] && typeof items[0] === 'object' ? (items[0] as Record<string, unknown>) : null;
+    return {
+      ...base,
+      title: String(pack.title || title),
+      pack: { id: String(pack.id || `packs/${pack.name || 'pack'}`), title: String(pack.title || title) },
+      items: first ? [{ id: String(first.id || first.name || 'item'), title: String(first.title || first.name || title), version: Number(first.version) || 1 }] : [],
+      itemCount: Number(payload.itemCount) || items.length || 0,
+    };
+  }
+  if (Array.isArray(payload.items) && payload.items.length) {
+    const items = payload.items.filter((it): it is Record<string, unknown> => Boolean(it) && typeof it === 'object');
+    return {
+      ...base,
+      title: String(items[0]?.title || items[0]?.name || title),
+      items: items.slice(0, 1).map((it) => ({
+        id: String(it.id || it.name || 'item'),
+        title: String(it.title || it.name || title),
+        version: Number(it.version) || 1,
+      })),
+      itemCount: items.length,
+    };
+  }
+  return base;
+}
+
+/**
+ * Seeded catalog rows (`community_entries`) are the official account's live works, but they were never written as
+ * submissions. Synthesize approved Submission objects so Creator Studio 作品管理 can list them.
+ */
+function submissionFromEntry(row: {
+  id: string;
+  kind: string;
+  slug: string;
+  title: string;
+  owner_name: string;
+  payload: unknown;
+  created_at: unknown;
+  updated_at: unknown;
+}) {
+  const payload = row.payload && typeof row.payload === 'object' ? (row.payload as Record<string, unknown>) : {};
+  const createdAt = asIso(row.created_at);
+  const updatedAt = asIso(row.updated_at);
+  const title = String(row.title || payload.title || row.slug).slice(0, 120);
+  const version = Number(payload.version) || 1;
+  const owner = row.owner_name;
+  const base = {
+    id: `entry:${row.id}`,
+    state: 'approved' as const,
+    title,
+    items: [] as Array<{ id: string; title: string; version: number }>,
+    createdAt,
+    updatedAt,
+  };
+  if (row.kind === 'example') {
+    return { ...base, film: { id: `films/${owner}/${row.slug}`, title, version } };
+  }
+  if (row.kind === 'tutorial') {
+    return { ...base, tutorial: { id: `tutorials/${owner}/${row.slug}`, title, version } };
+  }
+  if (row.kind === 'skill') {
+    const payloadKind = String(payload.kind || 'skill');
+    const kind = payloadKind === 'workbench' || payloadKind === 'connector' ? payloadKind : 'skill';
+    return { ...base, code: { id: `${kind}:${owner}/${row.slug}`, kind, title, version } };
+  }
+  if (row.kind === 'collection') {
+    const films = Array.isArray(payload.films) ? payload.films : [];
+    return {
+      ...base,
+      pack: { id: `packs/${owner}-${row.slug}`, title },
+      items: [{ id: `media/${owner}-${row.slug}`, title, version: 1 }],
+      itemCount: films.length || Number(payload.count) || 0,
+    };
+  }
+  return null;
+}
+
 communityRoutes.get('/v1/community/submissions', requireApiKey, async (c) => {
   const member = c.get('member')!;
-  const res = await query(
-    `SELECT id, status, work_id AS "workId", created_at AS "createdAt"
-     FROM community_submissions WHERE member_id = $1 ORDER BY created_at DESC LIMIT 50`,
+  const stored = await query<{
+    id: string;
+    status: string;
+    payload: unknown;
+    created_at: unknown;
+    updated_at: unknown;
+  }>(
+    `SELECT id, status, payload, created_at, updated_at
+     FROM community_submissions WHERE member_id = $1 ORDER BY created_at DESC LIMIT 100`,
     [member.memberId],
   );
-  return c.json({ submissions: res.rows });
+  const fromSubs = stored.rows.map(submissionFromRow).filter((s) => s.items.length || s.film || s.tutorial || s.code || s.pack);
+
+  const entries = await query<{
+    id: string;
+    kind: string;
+    slug: string;
+    title: string;
+    owner_name: string;
+    payload: unknown;
+    created_at: unknown;
+    updated_at: unknown;
+  }>(
+    `SELECT e.id, e.kind, e.slug, e.title, p.name AS owner_name, e.payload, e.created_at, e.updated_at
+     FROM community_entries e
+     JOIN community_profiles p ON p.member_id = e.owner_id
+     WHERE e.owner_id = $1
+     ORDER BY e.updated_at DESC
+     LIMIT 500`,
+    [member.memberId],
+  );
+  const fromEntries = entries.rows.flatMap((row) => {
+    const submission = submissionFromEntry(row);
+    return submission ? [submission] : [];
+  });
+
+  /* Real shares first; seeded catalog fills in what was never submitted through the review pipeline. */
+  return c.json({ submissions: [...fromSubs, ...fromEntries] });
 });
 
 communityRoutes.post('/v1/community/submissions/:id/withdraw', requireApiKey, async (c) => {

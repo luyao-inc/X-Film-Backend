@@ -18,15 +18,26 @@ libraryRoutes.get('/library/community/v2/catalog.json', async (c) => {
   return c.json(res.rows[0]!.payload);
 });
 
-libraryRoutes.get('/library/community/v2/shards/:sha.json', async (c) => {
-  const sha = c.req.param('sha').toLowerCase();
+/* Hono treats `:sha.json` as a param named `sha.json`, not `sha` — use `:file` and strip the suffix.
+   Serve the exact seeded JSON text: desktop verifies sha256 of the response body. */
+libraryRoutes.get('/library/community/v2/shards/:file', async (c) => {
+  const sha = String(c.req.param('file') || '').replace(/\.json$/i, '').toLowerCase();
   if (!/^[a-f0-9]{64}$/.test(sha)) throw new HttpError(400, 'Invalid shard id');
-  const res = await query<{ payload: unknown }>(
+  const res = await query<{ payload: string }>(
     `SELECT payload FROM community_library_shards WHERE sha256 = $1`,
     [sha],
   );
   if (!res.rowCount) throw new HttpError(404, 'Shard not found');
-  return c.json(res.rows[0]!.payload);
+  const body = typeof res.rows[0]!.payload === 'string'
+    ? res.rows[0]!.payload
+    : JSON.stringify(res.rows[0]!.payload);
+  return new Response(body, {
+    status: 200,
+    headers: {
+      'content-type': 'application/json; charset=utf-8',
+      'cache-control': 'public, max-age=31536000, immutable',
+    },
+  });
 });
 
 /** Content-addressed media files — still fetched from upstream by hash. */

@@ -21,6 +21,22 @@ export async function migrate() {
   const schema = readFileSync(resolve(config.root, 'src/db/schema.sql'), 'utf8');
   await exec(schema);
 
+  /* Existing installs created payload as JSONB; that round-trips into different bytes than
+     the sha256 recorded at seed. Coerce to TEXT so routes can serve the exact body. */
+  await exec(`
+    DO $$
+    BEGIN
+      IF EXISTS (
+        SELECT 1 FROM information_schema.columns
+        WHERE table_schema = 'public' AND table_name = 'community_library_shards'
+          AND column_name = 'payload' AND udt_name = 'jsonb'
+      ) THEN
+        ALTER TABLE community_library_shards
+          ALTER COLUMN payload TYPE TEXT USING payload::text;
+      END IF;
+    END $$;
+  `);
+
   const admin = await query<{ id: string }>(
     'SELECT id FROM admin_users WHERE username = $1',
     [config.adminUsername],

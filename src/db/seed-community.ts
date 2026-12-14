@@ -13,6 +13,7 @@
 import { config } from '../config.ts';
 import { closeDb, exec, query } from './pool.ts';
 import { hashPassword, id, now, randomToken } from '../lib/crypto.ts';
+import { rewriteBrandText, rewriteTutorialDocument } from '../lib/community-brand.ts';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
@@ -31,6 +32,20 @@ type Json = Record<string, unknown>;
 async function ensureSchema() {
   const schema = readFileSync(resolve(config.root, 'src/db/schema.sql'), 'utf8');
   await exec(schema);
+  /* Older DBs stored shard payload as JSONB; re-serialization broke desktop sha256 checks. */
+  await exec(`
+    DO $$
+    BEGIN
+      IF EXISTS (
+        SELECT 1 FROM information_schema.columns
+        WHERE table_schema = 'public' AND table_name = 'community_library_shards'
+          AND column_name = 'payload' AND udt_name = 'jsonb'
+      ) THEN
+        ALTER TABLE community_library_shards
+          ALTER COLUMN payload TYPE TEXT USING payload::text;
+      END IF;
+    END $$;
+  `);
 }
 
 async function fetchJson(path: string) {
@@ -240,6 +255,11 @@ async function upsertEntry(opts: {
   if (kind === 'collection' && Array.isArray(rewritten.films)) {
     rewritten.films = rewritten.films.map((ref) => (typeof ref === 'string' ? rewriteEntryRef(ref, handle) : ref));
   }
+  if (kind === 'tutorial') {
+    for (const key of ['title', 'description', 'summary', 'about'] as const) {
+      if (typeof rewritten[key] === 'string') rewritten[key] = rewriteBrandText(String(rewritten[key]));
+    }
+  }
 
   const entryId = `cent_${kind}_${sourceSlug}`.replace(/[^a-z0-9_]/gi, '_').slice(0, 80);
   const title = String(rewritten.title || sourceSlug);
@@ -356,6 +376,7 @@ export async function seedCommunity(opts: { force?: boolean } = {}) {
   await query(`DELETE FROM community_catalog WHERE id = 'index'`);
 
   const library = await seedLibraryCatalog({ handle, force: true, at });
+  const docs = await importTutorialDocuments();
 
   console.log(
     `[seed-community] stored ${n} entries (skills=${skills.length}, examples=${examples.length}, tutorials=${tutorials.length}, collections=${collections.length}) owned by @${handle}`,
@@ -369,8 +390,96 @@ export async function seedCommunity(opts: { force?: boolean } = {}) {
     tutorials: tutorials.length,
     collections: collections.length,
     library,
+    docs,
     source: MIRROR,
   };
+}
+
+/**
+ * Copy each tutorial's full document (body/doc/pictures) into community_entries.payload
+ * so the API serves local Postgres instead of proxying openfilm.dev. Rewrites OpenFilm → xfilm
+ * and strips GitHub jump links while importing.
+ */
+export async function importTutorialDocuments() {
+  const rows = await query<{
+    id: string;
+    slug: string;
+    title: string;
+    summary: string;
+    payload: Record<string, unknown>;
+    source_owner: string | null;
+    source_slug: string | null;
+    owner_name: string;
+  }>(
+    `SELECT e.id, e.slug, e.title, e.summary, e.payload, e.source_owner, e.source_slug, p.name AS owner_name
+     FROM community_entries e
+     JOIN community_profiles p ON p.member_id = e.owner_id
+     WHERE e.kind = 'tutorial'
+     ORDER BY e.sort_order, e.slug`,
+  );
+
+  let ok = 0;
+  let failed = 0;
+  const at = now();
+
+  for (const row of rows.rows) {
+    const sourceOwner = row.source_owner || row.owner_name;
+    const sourceSlug = row.source_slug || row.slug;
+    if (!sourceOwner || !sourceSlug) {
+      failed += 1;
+      continue;
+    }
+    try {
+      const raw = (await fetchJson(`/v1/community/tutorials/${encodeURIComponent(sourceOwner)}/${encodeURIComponent(sourceSlug)}`)) as Json;
+      const tutorial = raw.tutorial && typeof raw.tutorial === 'object' ? (raw.tutorial as Json) : raw;
+      if (!tutorial || typeof tutorial.body !== 'string') {
+        console.warn(`[seed-community] tutorial ${row.slug}: no body from ${sourceOwner}/${sourceSlug}`);
+        failed += 1;
+        continue;
+      }
+
+      const rewritten = rewriteTutorialDocument(tutorial);
+      const title = rewriteBrandText(String(rewritten.title || row.title || row.slug));
+      const about = rewriteBrandText(String(rewritten.about || rewritten.description || row.summary || ''));
+      const base = row.payload && typeof row.payload === 'object' ? { ...row.payload } : {};
+      const payload: Json = {
+        ...base,
+        owner: row.owner_name,
+        name: row.slug,
+        title,
+        description: about,
+        about,
+        version: rewritten.version ?? base.version ?? 1,
+        language: rewritten.language ?? base.language,
+        languages: rewritten.languages ?? base.languages,
+        tags: rewritten.tags ?? base.tags,
+        license: rewritten.license ?? base.license,
+        type: rewritten.type ?? base.type,
+        body: rewritten.body,
+        doc: rewritten.doc ?? null,
+        cover: rewritten.cover ?? base.cover ?? null,
+        pictures: Array.isArray(rewritten.pictures) ? rewritten.pictures : base.pictures ?? [],
+        film: rewritten.film ?? base.film ?? null,
+        at: rewritten.at ?? base.at ?? new Date(at).toISOString(),
+        document_imported_at: at,
+      };
+
+      await query(
+        `UPDATE community_entries
+         SET title = $2, summary = $3, payload = $4::jsonb, updated_at = $5
+         WHERE id = $1`,
+        [row.id, title, about, JSON.stringify(payload), at],
+      );
+      ok += 1;
+      console.log(`[seed-community] tutorial doc ${row.slug} ← ${sourceOwner}/${sourceSlug}`);
+    } catch (e) {
+      failed += 1;
+      console.warn(`[seed-community] tutorial ${row.slug} failed: ${(e as Error).message}`);
+    }
+  }
+
+  console.log(`[seed-community] tutorial documents imported ok=${ok} failed=${failed}`);
+  return { ok, failed, total: rows.rows.length };
 }
 
 function packSlugFor(handle: string, originalBy: string, slug: string, used: Set<string>) {
@@ -436,7 +545,7 @@ export async function seedLibraryCatalog(opts: { handle: string; force?: boolean
 
     await query(
       `INSERT INTO community_library_shards (sha256, bytes, payload, source_sha256, updated_at)
-       VALUES ($1,$2,$3::jsonb,$4,$5)
+       VALUES ($1,$2,$3,$4,$5)
        ON CONFLICT (sha256) DO UPDATE SET payload = EXCLUDED.payload, bytes = EXCLUDED.bytes, source_sha256 = EXCLUDED.source_sha256, updated_at = EXCLUDED.updated_at`,
       [sha256, bytes, shardJson, shardMeta.sha256, at],
     );
@@ -467,7 +576,14 @@ export async function seedLibraryCatalog(opts: { handle: string; force?: boolean
 
 if (process.argv[1]?.includes('seed-community')) {
   const force = process.argv.includes('--force');
-  seedCommunity({ force })
+  const docsOnly = process.argv.includes('--docs-only');
+  const run = docsOnly
+    ? async () => {
+        await ensureSchema();
+        return importTutorialDocuments();
+      }
+    : async () => seedCommunity({ force });
+  run()
     .then(async (r) => {
       console.log('[seed-community] done', r);
       await closeDb();

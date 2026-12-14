@@ -261,10 +261,12 @@ CREATE TABLE IF NOT EXISTS community_catalog (
 
 -- Rewritten community library shards (materials packs). Pack `by` / item `by` are xfilm;
 -- binary blobs stay content-addressed on the upstream CDN and are proxied by hash.
+-- `payload` is the exact JSON text that was hashed into `sha256` — must not be JSONB
+-- (re-serializing breaks the desktop community-library checksum).
 CREATE TABLE IF NOT EXISTS community_library_shards (
   sha256 TEXT PRIMARY KEY,
   bytes INT NOT NULL,
-  payload JSONB NOT NULL,
+  payload TEXT NOT NULL,
   source_sha256 TEXT,
   updated_at BIGINT NOT NULL
 );
