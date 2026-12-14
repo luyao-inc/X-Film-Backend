@@ -137,7 +137,7 @@ authRoutes.post('/api/account/email/verify', async (c) => {
       await query('UPDATE members SET last_login_at = $2 WHERE id = $1', [memberId, now()]);
     } else {
       memberId = id('mem');
-      displayName = email.split('@')[0] || 'FilmGo user';
+      displayName = email.split('@')[0] || 'xfilm user';
       credits = 100;
       await query(
         `INSERT INTO members (id, email, password_hash, display_name, credits, created_at, last_login_at)
@@ -163,7 +163,7 @@ authRoutes.post('/api/account/register', async (c) => {
     });
     const email = body.email?.trim().toLowerCase();
     const password = body.password || '';
-    const displayName = body.displayName?.trim() || email?.split('@')[0] || 'FilmGo user';
+    const displayName = body.displayName?.trim() || email?.split('@')[0] || 'xfilm user';
     if (!email || !email.includes('@')) throw new HttpError(400, 'Valid email required');
     if (password.length < 6) throw new HttpError(400, 'Password must be at least 6 characters');
     const exists = await query('SELECT 1 FROM members WHERE email = $1', [email]);

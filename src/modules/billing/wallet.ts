@@ -26,7 +26,7 @@ async function applyDelta(
   const current = Number(locked.rows[0].credits);
   const next = Math.round((current + delta) * 10000) / 10000;
   if (next < -0.0001) {
-    throw new HttpError(402, 'Insufficient FilmGo balance', { code: 'balance' });
+    throw new HttpError(402, 'Insufficient xfilm balance', { code: 'balance' });
   }
   await client.query('UPDATE members SET credits = $2 WHERE id = $1', [memberId, next]);
   await client.query(

@@ -27,7 +27,7 @@ export function createApp() {
 
   app.get('/health', (c) => c.json({ ok: true, service: 'filmgo-backend' }));
 
-  // Desktop opens {OPENFILM_API_URL}/account/connect — send browsers to FilmGo-Front.
+  // Desktop opens {OPENFILM_API_URL}/account/connect — send browsers to xfilm-Front.
   app.get('/account', (c) => c.redirect(`${config.frontUrl}/account`, 302));
   app.get('/account/*', (c) => {
     const path = c.req.path; // /account/connect

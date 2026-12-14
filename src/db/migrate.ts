@@ -53,7 +53,7 @@ export async function migrate() {
     );
   }
 
-  // Import upstream catalog into community_entries owned by the FilmGo member profile.
+  // Import upstream catalog into community_entries owned by the xfilm member profile.
   try {
     await seedCommunity({ force: false });
   } catch (e) {

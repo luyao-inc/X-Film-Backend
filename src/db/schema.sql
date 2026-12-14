@@ -1,4 +1,4 @@
--- FilmGo cloud control plane
+-- xfilm cloud control plane
 
 CREATE TABLE IF NOT EXISTS members (
   id TEXT PRIMARY KEY,
@@ -239,7 +239,7 @@ CREATE TABLE IF NOT EXISTS community_entries (
   title TEXT NOT NULL DEFAULT '',
   summary TEXT NOT NULL DEFAULT '',
   payload JSONB NOT NULL,
-  -- Upstream path used only to proxy blobs (skills/films/tutorials) while FilmGo owns the row.
+  -- Upstream path used only to proxy blobs (skills/films/tutorials) while xfilm owns the row.
   source_owner TEXT,
   source_slug TEXT,
   sort_order INT NOT NULL DEFAULT 0,
@@ -259,7 +259,7 @@ CREATE TABLE IF NOT EXISTS community_catalog (
   updated_at BIGINT NOT NULL
 );
 
--- Rewritten community library shards (materials packs). Pack `by` / item `by` are FilmGo;
+-- Rewritten community library shards (materials packs). Pack `by` / item `by` are xfilm;
 -- binary blobs stay content-addressed on the upstream CDN and are proxied by hash.
 CREATE TABLE IF NOT EXISTS community_library_shards (
   sha256 TEXT PRIMARY KEY,

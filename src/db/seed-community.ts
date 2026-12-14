@@ -1,8 +1,8 @@
 /**
- * Import an upstream community index into FilmGo's relational tables.
+ * Import an upstream community index into xfilm's relational tables.
  *
  * Authors are always real members (community_profiles). This environment uses a
- * single community identity: FilmGo (`filmgo`), preferably bound to
+ * single community identity: xfilm (`filmgo`), preferably bound to
  * 994052848@qq.com when that account exists.
  *
  * Upstream mirror is an import source only — not the live author store.
@@ -24,7 +24,7 @@ const STATS_ID = 'stats';
 const LIBRARY_ID = 'library-v2';
 const FILMGO_EMAIL = (process.env.FILMGO_COMMUNITY_EMAIL || '994052848@qq.com').trim().toLowerCase();
 const FILMGO_HANDLE = 'filmgo';
-const FILMGO_DISPLAY = 'FilmGo';
+const FILMGO_DISPLAY = 'xfilm';
 
 type Json = Record<string, unknown>;
 
@@ -43,7 +43,7 @@ async function fetchJson(path: string) {
   return res.json() as Promise<unknown>;
 }
 
-/** Prefer the signed-in production account; otherwise create a system FilmGo member. */
+/** Prefer the signed-in production account; otherwise create a system xfilm member. */
 export async function ensureFilmGoMember(): Promise<{ memberId: string; handle: string }> {
   const at = now();
   const byEmail = await query<{ id: string }>(`SELECT id FROM members WHERE lower(email) = lower($1)`, [FILMGO_EMAIL]);
@@ -103,7 +103,7 @@ export async function ensureFilmGoMember(): Promise<{ memberId: string; handle: 
        display_name = EXCLUDED.display_name,
        headline = EXCLUDED.headline,
        updated_at = EXCLUDED.updated_at`,
-    [memberId, FILMGO_HANDLE, FILMGO_DISPLAY, 'FilmGo cloud community', 'FilmGo', at],
+    [memberId, FILMGO_HANDLE, FILMGO_DISPLAY, 'xfilm cloud community', 'xfilm', at],
   );
 
   return { memberId, handle: FILMGO_HANDLE };
@@ -323,7 +323,7 @@ export async function seedCommunity(opts: { force?: boolean } = {}) {
   for (const [i, e] of tutorials.entries()) n += (await upsertEntry({ memberId, handle, kind: 'tutorial', entry: e, sortOrder: i, at })) ? 1 : 0;
   for (const [i, e] of collections.entries()) n += (await upsertEntry({ memberId, handle, kind: 'collection', entry: e, sortOrder: i, at })) ? 1 : 0;
 
-  // Remap upstream stats keys (owner/name) onto FilmGo uids so Discover counts follow the migrated rows.
+  // Remap upstream stats keys (owner/name) onto xfilm uids so Discover counts follow the migrated rows.
   const knownSlugs = new Set(
     [...skills, ...examples, ...tutorials].map((e) => String(e.name || '')).filter(Boolean),
   );
@@ -381,7 +381,7 @@ function packSlugFor(handle: string, originalBy: string, slug: string, used: Set
   return `${preferred}-${i}`;
 }
 
-/** Import materials packs; rewrite every pack/item publisher to FilmGo (data migration, not UI hardcoding). */
+/** Import materials packs; rewrite every pack/item publisher to xfilm (data migration, not UI hardcoding). */
 export async function seedLibraryCatalog(opts: { handle: string; force?: boolean; at?: number }) {
   const handle = opts.handle;
   const at = opts.at ?? now();

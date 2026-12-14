@@ -13,7 +13,7 @@ async function getKey() {
 /** Minimal TTS stub/real call for smoke tests. */
 export async function runElevenLabsTts(text: string) {
   const key = await getKey();
-  const safeText = (text || 'Hello from FilmGo').slice(0, 500);
+  const safeText = (text || 'Hello from xfilm').slice(0, 500);
 
   if (key) {
     try {

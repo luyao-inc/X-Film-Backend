@@ -1,4 +1,4 @@
-name: filmgo-cloud
+name: xfilm-cloud
 
 services:
   postgres:
@@ -10,7 +10,7 @@ services:
     ports:
       - "127.0.0.1:5437:5432"
     volumes:
-      - filmgo-pg-data:/var/lib/postgresql/data
+      - xfilm-pg-data:/var/lib/postgresql/data
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U filmgo -d filmgo"]
       interval: 5s
@@ -22,7 +22,7 @@ services:
     ports:
       - "127.0.0.1:6382:6379"
     volumes:
-      - filmgo-redis-data:/data
+      - xfilm-redis-data:/data
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
@@ -39,7 +39,7 @@ services:
       - "127.0.0.1:9020:9000"
       - "127.0.0.1:9021:9001"
     volumes:
-      - filmgo-minio-data:/data
+      - xfilm-minio-data:/data
   minio-init:
     image: minio/mc:latest
     depends_on:
@@ -87,7 +87,7 @@ services:
       SMTP_USER: ${SMTP_USER:-}
       SMTP_PASSWORD: ${SMTP_PASSWORD:-}
       SMTP_FROM_EMAIL: ${SMTP_FROM_EMAIL:-}
-      SMTP_FROM_NAME: ${SMTP_FROM_NAME:-FilmGo}
+      SMTP_FROM_NAME: ${SMTP_FROM_NAME:-xfilm}
       OTP_ECHO: ${OTP_ECHO:-0}
       OTP_TTL_SECONDS: ${OTP_TTL_SECONDS:-600}
       OTP_RESEND_SECONDS: ${OTP_RESEND_SECONDS:-60}
@@ -97,7 +97,7 @@ services:
 
   front:
     build:
-      context: ../FilmGo-Front
+      context: ../xfilm-Front
       dockerfile: Dockerfile
     depends_on:
       - api
@@ -107,7 +107,7 @@ services:
 
   admin:
     build:
-      context: ../FilmGo-Admin
+      context: ../xfilm-Admin
       dockerfile: Dockerfile
     depends_on:
       - api
@@ -116,6 +116,6 @@ services:
     restart: unless-stopped
 
 volumes:
-  filmgo-pg-data:
-  filmgo-redis-data:
-  filmgo-minio-data:
+  xfilm-pg-data:
+  xfilm-redis-data:
+  xfilm-minio-data:

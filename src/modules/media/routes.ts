@@ -129,12 +129,12 @@ async function executeRun(runKey: string) {
       await query(`UPDATE media_runs SET charged = TRUE WHERE key = $1`, [runKey]);
     }
 
-    const text = run.request?.args?.text || run.request?.args?.prompt || 'FilmGo';
+    const text = run.request?.args?.text || run.request?.args?.prompt || 'xfilm';
     let result;
     if (run.verb === 'tts' || run.verb === 'music' || run.verb === 'sfx' || run.verb === 'sts' || run.verb === 'asr') {
       result = await runElevenLabsTts(String(text));
     } else {
-      result = await runElevenLabsTts(`FilmGo ${run.verb}`);
+      result = await runElevenLabsTts(`xfilm ${run.verb}`);
     }
 
     await query(

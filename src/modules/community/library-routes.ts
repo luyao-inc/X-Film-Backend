@@ -4,7 +4,7 @@ import { HttpError } from '../../lib/errors.ts';
 
 /**
  * Community materials library (desktop community-library.mjs).
- * Catalog/shards are FilmGo-owned data; binary blobs proxy upstream by content hash.
+ * Catalog/shards are xfilm-owned data; binary blobs proxy upstream by content hash.
  */
 export const libraryRoutes = new Hono();
 

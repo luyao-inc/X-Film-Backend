@@ -127,7 +127,7 @@ async function mirrorSkill(owner: string, slug: string, qs: string) {
 
 /**
  * Skill/plugin file manifests still live on the upstream blob host.
- * Proxy using the entry's source_owner/source_slug while FilmGo owns the listing.
+ * Proxy using the entry's source_owner/source_slug while xfilm owns the listing.
  */
 communityRoutes.get('/v1/community/skills/:owner/:name', async (c) => {
   const owner = c.req.param('owner');
@@ -271,11 +271,11 @@ async function filmGoProfileJson() {
      FROM community_profiles p WHERE lower(p.name) = 'filmgo' LIMIT 1`,
   );
   if (res.rowCount) return profileRow(res.rows[0] as never);
-  return { name: 'filmgo', displayName: 'FilmGo', bio: 'FilmGo cloud community', avatar: null, followers: 0, following: 0 };
+  return { name: 'filmgo', displayName: 'xfilm', bio: 'xfilm cloud community', avatar: null, followers: 0, following: 0 };
 }
 
 communityRoutes.get('/v1/community/profiles/openfilm', async (c) => {
-  // Capability probe used by desktop community-share.mjs — FilmGo is the sole community identity.
+  // Capability probe used by desktop community-share.mjs — xfilm is the sole community identity.
   return c.json({ profile: await filmGoProfileJson() });
 });
 

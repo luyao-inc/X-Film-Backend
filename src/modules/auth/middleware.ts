@@ -122,7 +122,7 @@ export const requireApiKey = createMiddleware(async (c, next) => {
   const auth = c.req.header('authorization');
   const bearer = auth?.startsWith('Bearer ') ? auth.slice(7).trim() : '';
   const m = bearer ? await memberFromApiKey(bearer) : null;
-  if (!m) throw new HttpError(401, 'Valid FilmGo API key required');
+  if (!m) throw new HttpError(401, 'Valid xfilm API key required');
   c.set('member', m);
   await next();
 });

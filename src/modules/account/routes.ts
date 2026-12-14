@@ -68,7 +68,7 @@ accountRoutes.get('/api/account/devices', requireMember, async (c) => {
       devices: res.rows.map((row) => ({
         id: row.id,
         prefix: row.token_prefix,
-        device: row.device || 'FilmGo Desktop',
+        device: row.device || 'xfilm Desktop',
         createdAt: Number(row.created_at),
       })),
     });
@@ -274,5 +274,5 @@ accountRoutes.get('/api/account/usage', requireMember, async (c) => {
 });
 
 accountRoutes.get('/v1/agent/models', requireApiKey, async (c) => {
-  return c.json({ models: [{ id: 'filmgo/default', name: 'FilmGo Default' }] });
+  return c.json({ models: [{ id: 'filmgo/default', name: 'xfilm Default' }] });
 });

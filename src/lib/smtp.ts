@@ -19,7 +19,7 @@ function otpEmailHtml(code: string): { subject: string; html: string } {
   const font = `ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif`;
   const mono = `ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,'Liberation Mono','Courier New',monospace`;
   return {
-    subject: `FilmGo · 登录验证码`,
+    subject: `xfilm · 登录验证码`,
     html: `<!DOCTYPE html>
 <html lang="zh-CN">
 <head><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/><meta name="color-scheme" content="dark"/><title>登录验证码</title></head>
@@ -29,13 +29,13 @@ function otpEmailHtml(code: string): { subject: string; html: string } {
       <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="max-width:480px;background:#111;border:1px solid #222;border-radius:12px;overflow:hidden;">
         <tr>
           <td style="padding:28px 28px 8px;border-bottom:1px solid #1f1f1f;">
-            <span style="font-size:15px;font-weight:500;letter-spacing:-0.03em;color:#fafafa;">FilmGo</span>
+            <span style="font-size:15px;font-weight:500;letter-spacing:-0.03em;color:#fafafa;">xfilm</span>
           </td>
         </tr>
         <tr>
           <td style="padding:28px;">
             <h1 style="margin:0 0 8px;font-size:20px;font-weight:600;letter-spacing:-0.03em;color:#fafafa;line-height:1.3;">登录验证</h1>
-            <p style="margin:0 0 24px;font-size:14px;line-height:1.55;color:#a3a3a3;">使用下方验证码登录或注册 FilmGo。</p>
+            <p style="margin:0 0 24px;font-size:14px;line-height:1.55;color:#a3a3a3;">使用下方验证码登录或注册 xfilm。</p>
             <p style="margin:0 0 10px;font-size:12px;font-weight:500;letter-spacing:0.06em;text-transform:uppercase;color:#737373;">验证码</p>
             <div style="background:#0a0a0a;border:1px solid #2a2a2a;border-radius:8px;padding:20px 16px;text-align:center;">
               <span style="font-family:${mono};font-size:32px;font-weight:600;letter-spacing:0.35em;color:#fafafa;padding-left:0.35em;">${code}</span>
@@ -45,7 +45,7 @@ function otpEmailHtml(code: string): { subject: string; html: string } {
         </tr>
         <tr>
           <td style="padding:16px 28px 22px;border-top:1px solid #1f1f1f;">
-            <p style="margin:0;font-size:12px;color:#525252;text-align:left;">© ${year} FilmGo</p>
+            <p style="margin:0;font-size:12px;color:#525252;text-align:left;">© ${year} xfilm</p>
           </td>
         </tr>
       </table>

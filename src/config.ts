@@ -56,7 +56,7 @@ export const config = {
     user: process.env.SMTP_USER?.trim() || '',
     password: process.env.SMTP_PASSWORD?.trim() || '',
     fromEmail: process.env.SMTP_FROM_EMAIL?.trim() || process.env.SMTP_USER?.trim() || '',
-    fromName: process.env.SMTP_FROM_NAME?.trim() || 'FilmGo',
+    fromName: process.env.SMTP_FROM_NAME?.trim() || 'xfilm',
   },
   /** Echo OTP in API response only when forced, or when SMTP is not configured. */
   otpEcho: process.env.OTP_ECHO === '1' || !Boolean(process.env.SMTP_USER?.trim() && process.env.SMTP_PASSWORD?.trim()),
