@@ -53,11 +53,11 @@ export async function migrate() {
     );
   }
 
-  // First boot: copy OpenFilm's shared community catalog so desktop Discover works offline/local.
+  // Import upstream catalog into community_entries owned by the FilmGo member profile.
   try {
     await seedCommunity({ force: false });
   } catch (e) {
-    console.warn(`[migrate] community catalog seed skipped: ${(e as Error).message}`);
+    console.warn(`[migrate] community seed skipped: ${(e as Error).message}`);
   }
 }
 

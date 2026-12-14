@@ -7,6 +7,7 @@ import { authRoutes } from './modules/auth/routes.ts';
 import { accountRoutes } from './modules/account/routes.ts';
 import { mediaRoutes } from './modules/media/routes.ts';
 import { communityRoutes } from './modules/community/routes.ts';
+import { libraryRoutes } from './modules/community/library-routes.ts';
 import { adminRoutes } from './modules/admin/routes.ts';
 
 export function createApp() {
@@ -39,6 +40,7 @@ export function createApp() {
   app.route('/', accountRoutes);
   app.route('/', mediaRoutes);
   app.route('/', communityRoutes);
+  app.route('/', libraryRoutes);
   app.route('/', adminRoutes);
 
   app.put('/local-upload/:key', async (c) => {

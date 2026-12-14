@@ -1,22 +1,32 @@
 /**
- * Mirror OpenFilm's community catalog into FilmGo's database.
+ * Import an upstream community index into FilmGo's relational tables.
  *
- * Source (override with OPENFILM_COMMUNITY_MIRROR):
- *   GET {mirror}/v1/community/index
- *   GET {mirror}/v1/community/stats
+ * Authors are always real members (community_profiles). This environment uses a
+ * single community identity: FilmGo (`filmgo`), preferably bound to
+ * 994052848@qq.com when that account exists.
+ *
+ * Upstream mirror is an import source only — not the live author store.
  *
  * Usage:
- *   DATABASE_URL=postgres://filmgo:filmgo@127.0.0.1:5437/filmgo USE_PGLITE=0 pnpm db:seed-community
+ *   DATABASE_URL=postgres://filmgo:filmgo@127.0.0.1:5437/filmgo USE_PGLITE=0 pnpm db:seed-community -- --force
  */
 import { config } from '../config.ts';
 import { closeDb, exec, query } from './pool.ts';
-import { now } from '../lib/crypto.ts';
+import { hashPassword, id, now, randomToken } from '../lib/crypto.ts';
+import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 
 const MIRROR = (process.env.OPENFILM_COMMUNITY_MIRROR || 'https://openfilm.dev').replace(/\/+$/, '');
-const INDEX_ID = 'index';
+const LIBRARY_MIRROR = (process.env.OPENFILM_LIBRARY_MIRROR || 'https://openfilm.dev/library').replace(/\/+$/, '');
+const META_ID = 'meta';
 const STATS_ID = 'stats';
+const LIBRARY_ID = 'library-v2';
+const FILMGO_EMAIL = (process.env.FILMGO_COMMUNITY_EMAIL || '994052848@qq.com').trim().toLowerCase();
+const FILMGO_HANDLE = 'filmgo';
+const FILMGO_DISPLAY = 'FilmGo';
+
+type Json = Record<string, unknown>;
 
 async function ensureSchema() {
   const schema = readFileSync(resolve(config.root, 'src/db/schema.sql'), 'utf8');
@@ -33,39 +43,308 @@ async function fetchJson(path: string) {
   return res.json() as Promise<unknown>;
 }
 
-export async function seedCommunity(opts: { force?: boolean } = {}) {
-  await ensureSchema();
+/** Prefer the signed-in production account; otherwise create a system FilmGo member. */
+export async function ensureFilmGoMember(): Promise<{ memberId: string; handle: string }> {
+  const at = now();
+  const byEmail = await query<{ id: string }>(`SELECT id FROM members WHERE lower(email) = lower($1)`, [FILMGO_EMAIL]);
+  let memberId = byEmail.rows[0]?.id;
 
-  if (!opts.force) {
-    const existing = await query<{ id: string }>(
-      `SELECT id FROM community_catalog WHERE id = $1`,
-      [INDEX_ID],
+  // Free the public handle if another member already holds it.
+  await query(`UPDATE members SET username = NULL WHERE lower(username) = lower($1) AND id <> COALESCE($2, '')`, [
+    FILMGO_HANDLE,
+    memberId ?? '',
+  ]);
+
+  if (memberId) {
+    await query(`UPDATE members SET display_name = $2, username = $3 WHERE id = $1`, [
+      memberId,
+      FILMGO_DISPLAY,
+      FILMGO_HANDLE,
+    ]);
+  } else {
+    const byHandle = await query<{ id: string }>(
+      `SELECT m.id FROM members m
+       LEFT JOIN community_profiles p ON p.member_id = m.id
+       WHERE lower(m.username) = lower($1) OR lower(p.name) = lower($1)
+       LIMIT 1`,
+      [FILMGO_HANDLE],
     );
-    if (existing.rowCount) {
-      console.log('[seed-community] index already present; pass --force to refresh');
-      return { skipped: true as const };
+    memberId = byHandle.rows[0]?.id;
+    if (!memberId) {
+      memberId = id('mem');
+      await query(
+        `INSERT INTO members (id, email, password_hash, display_name, username, credits, created_at, last_login_at)
+         VALUES ($1,$2,$3,$4,$5,100,$6,$6)`,
+        [memberId, FILMGO_EMAIL, hashPassword(randomToken(24)), FILMGO_DISPLAY, FILMGO_HANDLE, at],
+      );
+    } else {
+      await query(`UPDATE members SET display_name = $2, username = $3, email = COALESCE(email, $4) WHERE id = $1`, [
+        memberId,
+        FILMGO_DISPLAY,
+        FILMGO_HANDLE,
+        FILMGO_EMAIL,
+      ]);
     }
   }
 
-  console.log(`[seed-community] fetching catalog from ${MIRROR} …`);
-  const index = await fetchJson('/v1/community/index');
-  if (!index || typeof index !== 'object' || (index as { version?: unknown }).version !== 1) {
+  // Free the handle if another profile holds it.
+  await query(`UPDATE community_profiles SET name = $2 WHERE lower(name) = lower($1) AND member_id <> $3`, [
+    FILMGO_HANDLE,
+    `retired-${FILMGO_HANDLE}-${Date.now().toString(36)}`,
+    memberId,
+  ]);
+
+  await query(
+    `INSERT INTO community_profiles
+      (member_id, name, display_name, bio, avatar, pronouns, headline, location, links, banner, created_at, updated_at)
+     VALUES ($1,$2,$3,$4,NULL,NULL,$5,NULL,'[]'::jsonb,NULL,$6,$6)
+     ON CONFLICT (member_id) DO UPDATE SET
+       name = EXCLUDED.name,
+       display_name = EXCLUDED.display_name,
+       headline = EXCLUDED.headline,
+       updated_at = EXCLUDED.updated_at`,
+    [memberId, FILMGO_HANDLE, FILMGO_DISPLAY, 'FilmGo cloud community', 'FilmGo', at],
+  );
+
+  return { memberId, handle: FILMGO_HANDLE };
+}
+
+function asArray(v: unknown): Json[] {
+  return Array.isArray(v) ? (v.filter((x) => x && typeof x === 'object') as Json[]) : [];
+}
+
+function rewriteOwnerFields(entry: Json, handle: string, kind?: string): Json {
+  // Desktop protocol: hosted community skills must use via=openfilm + openfilm.dev/@owner
+  // (GitHub `repo` alone makes uid/author hypit-ai/… even after owner is rewritten).
+  const next: Json = { ...entry, owner: handle };
+  if (typeof next.by === 'string') next.by = handle;
+  if (kind === 'skill' || next.via === 'openfilm' || next.via == null || next.via === '') {
+    next.via = 'openfilm';
+    next.repo = `https://openfilm.dev/@${handle}`;
+  }
+  return next;
+}
+
+/** Map `owner/name` stats onto `@filmgo/name` (merge counts when several upstream authors share a slug). */
+function rewriteStats(raw: unknown, handle: string, knownSlugs: Set<string>): unknown {
+  if (!raw || typeof raw !== 'object') return { stats: {}, updated: new Date().toISOString() };
+  const root = raw as Json;
+  const incoming = root.stats && typeof root.stats === 'object' && !Array.isArray(root.stats) ? (root.stats as Record<string, unknown>) : {};
+  const out: Record<string, Record<string, number>> = {};
+  for (const [key, value] of Object.entries(incoming)) {
+    const slash = key.indexOf('/');
+    if (slash <= 0) continue;
+    const slug = key.slice(slash + 1);
+    if (knownSlugs.size && !knownSlugs.has(slug)) continue;
+    const dest = `${handle}/${slug}`;
+    const row = value && typeof value === 'object' ? (value as Record<string, unknown>) : {};
+    const prev = out[dest] ?? {};
+    for (const [metric, n] of Object.entries(row)) {
+      if (typeof n === 'number' && Number.isFinite(n)) prev[metric] = (prev[metric] ?? 0) + n;
+    }
+    out[dest] = prev;
+  }
+  return { stats: out, updated: typeof root.updated === 'string' ? root.updated : new Date().toISOString() };
+}
+
+function rewriteReplaced(replaced: unknown, handle: string): unknown {
+  if (!Array.isArray(replaced)) return replaced ?? {};
+  return replaced.map((row) => {
+    if (!row || typeof row !== 'object') return row;
+    const r = { ...(row as Json) };
+    for (const key of ['uid', 'successor'] as const) {
+      const v = r[key];
+      if (typeof v === 'string' && v.includes('/')) {
+        const slug = v.slice(v.indexOf('/') + 1);
+        r[key] = `${handle}/${slug}`;
+      }
+    }
+    return r;
+  });
+}
+
+function rewriteEntryRef(ref: string, handle: string): string {
+  // example:owner/name | skill:owner/name | pack:by/id | tutorial:owner/name
+  const m = /^(example|skill|pack|tutorial|asset):([^/]+)\/(.+)$/i.exec(ref.trim());
+  if (!m) return ref;
+  return `${m[1]!.toLowerCase()}:${handle}/${m[3]}`;
+}
+
+function rewriteFeatured(featured: unknown, handle: string): unknown {
+  if (!featured || typeof featured !== 'object') return featured;
+  const f = { ...(featured as Json) };
+  if (Array.isArray(f.makers)) f.makers = f.makers.map(() => handle);
+  if (Array.isArray(f.pins)) {
+    f.pins = f.pins.map((p) => {
+      if (typeof p !== 'string') return p;
+      if (p.includes('/')) {
+        const [, name] = p.split('/');
+        return `${handle}/${name}`;
+      }
+      return rewriteEntryRef(p, handle);
+    });
+  }
+  if (Array.isArray(f.shelves)) {
+    f.shelves = f.shelves.map((shelf) => {
+      if (!shelf || typeof shelf !== 'object') return shelf;
+      const s = { ...(shelf as Json) };
+      if (Array.isArray(s.items)) {
+        s.items = s.items.map((item) => {
+          if (typeof item === 'string') return rewriteEntryRef(item, handle);
+          if (item && typeof item === 'object') {
+            const it = { ...(item as Json) };
+            if (typeof it.id === 'string' && it.id.includes('/')) {
+              const parts = it.id.split('/');
+              it.id = `${handle}/${parts.slice(1).join('/')}`;
+            }
+            return it;
+          }
+          return item;
+        });
+      }
+      return s;
+    });
+  }
+  if (Array.isArray(f.homeItems)) {
+    f.homeItems = f.homeItems.map((item) => (typeof item === 'string' ? rewriteEntryRef(item, handle) : item));
+  }
+  return f;
+}
+
+async function upsertEntry(opts: {
+  memberId: string;
+  handle: string;
+  kind: 'skill' | 'example' | 'tutorial' | 'collection';
+  entry: Json;
+  sortOrder: number;
+  at: number;
+}) {
+  const { memberId, handle, kind, entry, sortOrder, at } = opts;
+  const githubOwner = typeof entry.repo === 'string'
+    ? /^https:\/\/github\.com\/([\w.-]+)\/([\w.-]+)/i.exec(entry.repo)?.[1] ?? null
+    : null;
+  // Prefer the GitHub owner when present (hosted index `owner` can be a stale user id).
+  const sourceOwner =
+    githubOwner ||
+    (typeof entry.owner === 'string' && entry.owner) ||
+    (typeof entry.by === 'string' ? entry.by : null);
+  const sourceSlug =
+    typeof entry.name === 'string'
+      ? entry.name
+      : typeof entry.id === 'string'
+        ? entry.id
+        : null;
+  if (!sourceSlug) return false;
+
+  const rewritten = rewriteOwnerFields(entry, handle, kind);
+  if (kind === 'collection' && Array.isArray(rewritten.films)) {
+    rewritten.films = rewritten.films.map((ref) => (typeof ref === 'string' ? rewriteEntryRef(ref, handle) : ref));
+  }
+
+  const entryId = `cent_${kind}_${sourceSlug}`.replace(/[^a-z0-9_]/gi, '_').slice(0, 80);
+  const title = String(rewritten.title || sourceSlug);
+  const summary = String(rewritten.description || rewritten.summary || '');
+
+  await query(
+    `INSERT INTO community_entries
+      (id, owner_id, kind, slug, title, summary, payload, source_owner, source_slug, sort_order, created_at, updated_at)
+     VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,$8,$9,$10,$11,$11)
+     ON CONFLICT (kind, slug) DO UPDATE SET
+       owner_id = EXCLUDED.owner_id,
+       title = EXCLUDED.title,
+       summary = EXCLUDED.summary,
+       payload = EXCLUDED.payload,
+       source_owner = EXCLUDED.source_owner,
+       source_slug = EXCLUDED.source_slug,
+       sort_order = EXCLUDED.sort_order,
+       updated_at = EXCLUDED.updated_at`,
+    [
+      entryId,
+      memberId,
+      kind,
+      sourceSlug,
+      title,
+      summary,
+      JSON.stringify(rewritten),
+      sourceOwner,
+      sourceSlug,
+      sortOrder,
+      at,
+    ],
+  );
+  return true;
+}
+
+export async function seedCommunity(opts: { force?: boolean } = {}) {
+  await ensureSchema();
+  const { memberId, handle } = await ensureFilmGoMember();
+
+  if (!opts.force) {
+    const existing = await query<{ n: string }>(`SELECT count(*)::text AS n FROM community_entries`);
+    const library = await seedLibraryCatalog({ handle, force: false });
+    if (Number(existing.rows[0]?.n || 0) > 0) {
+      console.log('[seed-community] entries already present; pass --force to refresh');
+      return { skipped: true as const, memberId, handle, library };
+    }
+  }
+
+  console.log(`[seed-community] importing catalog from ${MIRROR} as @${handle} …`);
+  const index = (await fetchJson('/v1/community/index')) as Json;
+  if (!index || index.version !== 1) {
     throw new Error('mirror did not return a version-1 community index');
   }
 
-  let stats: unknown = { stats: {}, updated: new Date().toISOString() };
+  let statsRaw: unknown = { stats: {}, updated: new Date().toISOString() };
   try {
-    stats = await fetchJson('/v1/community/stats');
+    statsRaw = await fetchJson('/v1/community/stats');
   } catch (e) {
     console.warn(`[seed-community] stats unavailable (${(e as Error).message}); storing empty`);
   }
 
   const at = now();
+  if (opts.force) {
+    await query(`DELETE FROM community_entries`);
+  }
+
+  // Upstream sometimes lists tutorials inside `skills`; keep only installable skill/workbench rows
+  // that ship a file manifest (built-in workbenches like browser/canvas/cut have none and 404 on download).
+  const skills = asArray(index.skills).filter((e) => {
+    const k = String(e.kind || 'skill');
+    if (k !== 'skill' && k !== 'workbench') return false;
+    return Array.isArray(e.files) && e.files.length > 0;
+  });
+  const examples = asArray(index.examples);
+  const tutorials = asArray(index.tutorials);
+  const collections = asArray(index.collections);
+
+  let n = 0;
+  for (const [i, e] of skills.entries()) n += (await upsertEntry({ memberId, handle, kind: 'skill', entry: e, sortOrder: i, at })) ? 1 : 0;
+  for (const [i, e] of examples.entries()) n += (await upsertEntry({ memberId, handle, kind: 'example', entry: e, sortOrder: i, at })) ? 1 : 0;
+  for (const [i, e] of tutorials.entries()) n += (await upsertEntry({ memberId, handle, kind: 'tutorial', entry: e, sortOrder: i, at })) ? 1 : 0;
+  for (const [i, e] of collections.entries()) n += (await upsertEntry({ memberId, handle, kind: 'collection', entry: e, sortOrder: i, at })) ? 1 : 0;
+
+  // Remap upstream stats keys (owner/name) onto FilmGo uids so Discover counts follow the migrated rows.
+  const knownSlugs = new Set(
+    [...skills, ...examples, ...tutorials].map((e) => String(e.name || '')).filter(Boolean),
+  );
+  const stats = rewriteStats(statsRaw, handle, knownSlugs);
+
+  const meta = {
+    version: 1,
+    featured: rewriteFeatured(index.featured, handle),
+    news: index.news ?? [],
+    trusted: Array.isArray(index.trusted) ? [handle] : index.trusted,
+    trustedSigned: index.trustedSigned ?? null,
+    revoked: index.revoked ?? [],
+    replaced: rewriteReplaced(index.replaced, handle),
+    source: MIRROR,
+  };
+
   await query(
     `INSERT INTO community_catalog (id, payload, source, updated_at)
      VALUES ($1, $2::jsonb, $3, $4)
      ON CONFLICT (id) DO UPDATE SET payload = EXCLUDED.payload, source = EXCLUDED.source, updated_at = EXCLUDED.updated_at`,
-    [INDEX_ID, JSON.stringify(index), MIRROR, at],
+    [META_ID, JSON.stringify(meta), MIRROR, at],
   );
   await query(
     `INSERT INTO community_catalog (id, payload, source, updated_at)
@@ -73,20 +352,117 @@ export async function seedCommunity(opts: { force?: boolean } = {}) {
      ON CONFLICT (id) DO UPDATE SET payload = EXCLUDED.payload, source = EXCLUDED.source, updated_at = EXCLUDED.updated_at`,
     [STATS_ID, JSON.stringify(stats), MIRROR, at],
   );
+  // Drop legacy blob index if present — live index is assembled from community_entries.
+  await query(`DELETE FROM community_catalog WHERE id = 'index'`);
 
-  const skills = Array.isArray((index as { skills?: unknown[] }).skills)
-    ? (index as { skills: unknown[] }).skills.length
-    : 0;
-  const examples = Array.isArray((index as { examples?: unknown[] }).examples)
-    ? (index as { examples: unknown[] }).examples.length
-    : 0;
-  const tutorials = Array.isArray((index as { tutorials?: unknown[] }).tutorials)
-    ? (index as { tutorials: unknown[] }).tutorials.length
-    : 0;
+  const library = await seedLibraryCatalog({ handle, force: true, at });
+
   console.log(
-    `[seed-community] stored index (skills=${skills}, examples=${examples}, tutorials=${tutorials}) from ${MIRROR}`,
+    `[seed-community] stored ${n} entries (skills=${skills.length}, examples=${examples.length}, tutorials=${tutorials.length}, collections=${collections.length}) owned by @${handle}`,
   );
-  return { skipped: false as const, skills, examples, tutorials, source: MIRROR };
+  return {
+    skipped: false as const,
+    memberId,
+    handle,
+    skills: skills.length,
+    examples: examples.length,
+    tutorials: tutorials.length,
+    collections: collections.length,
+    library,
+    source: MIRROR,
+  };
+}
+
+function packSlugFor(handle: string, originalBy: string, slug: string, used: Set<string>) {
+  const preferred = originalBy.toLowerCase() === 'openfilm' ? `${handle}/${slug}` : `${handle}/${originalBy}-${slug}`;
+  if (!used.has(preferred)) return preferred;
+  let i = 2;
+  while (used.has(`${preferred}-${i}`)) i += 1;
+  return `${preferred}-${i}`;
+}
+
+/** Import materials packs; rewrite every pack/item publisher to FilmGo (data migration, not UI hardcoding). */
+export async function seedLibraryCatalog(opts: { handle: string; force?: boolean; at?: number }) {
+  const handle = opts.handle;
+  const at = opts.at ?? now();
+
+  if (!opts.force) {
+    const existing = await query<{ id: string }>(`SELECT id FROM community_catalog WHERE id = $1`, [LIBRARY_ID]);
+    if (existing.rowCount) {
+      console.log('[seed-community] library catalog already present; pass --force to refresh');
+      return { skipped: true as const };
+    }
+  }
+
+  console.log(`[seed-community] importing library catalog from ${LIBRARY_MIRROR} as @${handle} …`);
+  const catalogUrl = `${LIBRARY_MIRROR}/community/v2/catalog.json`;
+  const res = await fetch(catalogUrl, { headers: { accept: 'application/json' }, signal: AbortSignal.timeout(120_000) });
+  if (!res.ok) throw new Error(`${catalogUrl} → ${res.status}`);
+  const raw = (await res.json()) as { version?: number; packs?: Json[]; starter?: string[] };
+  if (raw.version !== 2 || !Array.isArray(raw.packs)) throw new Error('library mirror did not return a version-2 catalog');
+
+  if (opts.force) await query(`DELETE FROM community_library_shards`);
+
+  const used = new Set<string>();
+  const idMap = new Map<string, string>();
+  const packs: Json[] = [];
+
+  for (const entry of raw.packs) {
+    const oldId = String(entry.id || '');
+    const originalBy = String(entry.by || oldId.split('/')[0] || 'openfilm');
+    const slug = oldId.includes('/') ? oldId.split('/').slice(1).join('/') : oldId;
+    if (!slug) continue;
+    const newId = packSlugFor(handle, originalBy, slug, used);
+    used.add(newId);
+    idMap.set(oldId, newId);
+
+    const shardMeta = entry.shard as { sha256?: string; bytes?: number } | undefined;
+    if (!shardMeta?.sha256) continue;
+
+    const shardUrl = `${LIBRARY_MIRROR}/community/v2/shards/${shardMeta.sha256}.json`;
+    const shardRes = await fetch(shardUrl, { headers: { accept: 'application/json' }, signal: AbortSignal.timeout(60_000) });
+    if (!shardRes.ok) {
+      console.warn(`[seed-community] skip pack ${oldId}: shard ${shardMeta.sha256} → ${shardRes.status}`);
+      continue;
+    }
+    const shardBody = (await shardRes.json()) as Json;
+    const items = Array.isArray(shardBody.items)
+      ? (shardBody.items as Json[]).map((it) => ({ ...it, by: handle }))
+      : [];
+    const rewrittenShard = { ...shardBody, pack: newId, items };
+    const shardJson = JSON.stringify(rewrittenShard);
+    const sha256 = createHash('sha256').update(shardJson).digest('hex');
+    const bytes = Buffer.byteLength(shardJson);
+
+    await query(
+      `INSERT INTO community_library_shards (sha256, bytes, payload, source_sha256, updated_at)
+       VALUES ($1,$2,$3::jsonb,$4,$5)
+       ON CONFLICT (sha256) DO UPDATE SET payload = EXCLUDED.payload, bytes = EXCLUDED.bytes, source_sha256 = EXCLUDED.source_sha256, updated_at = EXCLUDED.updated_at`,
+      [sha256, bytes, shardJson, shardMeta.sha256, at],
+    );
+
+    packs.push({
+      ...entry,
+      id: newId,
+      by: handle,
+      shard: { sha256, bytes },
+    });
+  }
+
+  const starter = Array.isArray(raw.starter)
+    ? raw.starter.map((s) => idMap.get(s) || (typeof s === 'string' && s.startsWith('openfilm/') ? `${handle}/${s.slice('openfilm/'.length)}` : s)).filter((s) => packs.some((p) => p.id === s))
+    : [];
+
+  const rewritten = { version: 2, packs, starter };
+  await query(
+    `INSERT INTO community_catalog (id, payload, source, updated_at)
+     VALUES ($1, $2::jsonb, $3, $4)
+     ON CONFLICT (id) DO UPDATE SET payload = EXCLUDED.payload, source = EXCLUDED.source, updated_at = EXCLUDED.updated_at`,
+    [LIBRARY_ID, JSON.stringify(rewritten), LIBRARY_MIRROR, at],
+  );
+
+  console.log(`[seed-community] library packs=${packs.length} shards owned by @${handle}`);
+  return { skipped: false as const, packs: packs.length };
 }
 
 if (process.argv[1]?.includes('seed-community')) {

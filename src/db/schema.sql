@@ -229,11 +229,42 @@ CREATE TABLE IF NOT EXISTS community_reports (
   created_at BIGINT NOT NULL
 );
 
--- Shared community catalog mirrored from OpenFilm (plugins/skills/examples/tutorials/…).
--- Desktop reads GET /v1/community/index and /v1/community/stats from this blob.
+-- Catalog listing rows owned by real members (community_profiles). Seed may import
+-- from an upstream mirror once; authors always resolve through owner_id → members.
+CREATE TABLE IF NOT EXISTS community_entries (
+  id TEXT PRIMARY KEY,
+  owner_id TEXT NOT NULL REFERENCES members(id) ON DELETE CASCADE,
+  kind TEXT NOT NULL CHECK (kind IN ('skill', 'example', 'tutorial', 'collection')),
+  slug TEXT NOT NULL,
+  title TEXT NOT NULL DEFAULT '',
+  summary TEXT NOT NULL DEFAULT '',
+  payload JSONB NOT NULL,
+  -- Upstream path used only to proxy blobs (skills/films/tutorials) while FilmGo owns the row.
+  source_owner TEXT,
+  source_slug TEXT,
+  sort_order INT NOT NULL DEFAULT 0,
+  created_at BIGINT NOT NULL,
+  updated_at BIGINT NOT NULL,
+  UNIQUE (kind, slug)
+);
+CREATE INDEX IF NOT EXISTS idx_community_entries_owner ON community_entries(owner_id, kind);
+CREATE INDEX IF NOT EXISTS idx_community_entries_kind ON community_entries(kind, sort_order);
+
+-- Non-entry catalog shelves (featured/news/trusted/…) plus optional stats blob.
+-- Not a substitute for authors — those live in members / community_profiles / community_entries.
 CREATE TABLE IF NOT EXISTS community_catalog (
   id TEXT PRIMARY KEY,
   payload JSONB NOT NULL,
   source TEXT NOT NULL DEFAULT 'openfilm.dev',
+  updated_at BIGINT NOT NULL
+);
+
+-- Rewritten community library shards (materials packs). Pack `by` / item `by` are FilmGo;
+-- binary blobs stay content-addressed on the upstream CDN and are proxied by hash.
+CREATE TABLE IF NOT EXISTS community_library_shards (
+  sha256 TEXT PRIMARY KEY,
+  bytes INT NOT NULL,
+  payload JSONB NOT NULL,
+  source_sha256 TEXT,
   updated_at BIGINT NOT NULL
 );

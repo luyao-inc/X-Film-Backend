@@ -17,13 +17,71 @@ async function catalogPayload(id: string) {
   return res.rows[0]?.payload ?? null;
 }
 
-/** Desktop Discover: plugins, skills, examples, tutorials, featured shelves. */
+type EntryRow = {
+  kind: string;
+  slug: string;
+  payload: unknown;
+  owner_name: string;
+  source_owner: string | null;
+  source_slug: string | null;
+};
+
+async function loadEntries() {
+  return query<EntryRow>(
+    `SELECT e.kind, e.slug, e.payload, p.name AS owner_name, e.source_owner, e.source_slug
+     FROM community_entries e
+     JOIN community_profiles p ON p.member_id = e.owner_id
+     ORDER BY e.kind, e.sort_order, e.slug`,
+  );
+}
+
+function entryPayload(row: EntryRow) {
+  const base = row.payload && typeof row.payload === 'object' ? { ...(row.payload as Record<string, unknown>) } : {};
+  base.owner = row.owner_name;
+  if (typeof base.by === 'string') base.by = row.owner_name;
+  return base;
+}
+
+/** Assemble Discover index from community_entries + profile owners (not a mirrored JSON author list). */
 communityRoutes.get('/v1/community/index', async (c) => {
-  const payload = await catalogPayload('index');
-  if (!payload || typeof payload !== 'object') {
+  const entries = await loadEntries();
+  if (!entries.rowCount) {
+    // Legacy fallback while operators re-seed.
+    const legacy = await catalogPayload('index');
+    if (legacy && typeof legacy === 'object') return c.json(legacy);
     throw new HttpError(503, 'Community index is not seeded yet');
   }
-  return c.json(payload);
+
+  const meta = (await catalogPayload('meta')) as Record<string, unknown> | null;
+  const skills: unknown[] = [];
+  const examples: unknown[] = [];
+  const tutorials: unknown[] = [];
+  const collections: unknown[] = [];
+  for (const row of entries.rows) {
+    const item = entryPayload(row);
+    const payloadKind = item && typeof item === 'object' ? String((item as Record<string, unknown>).kind || '') : '';
+    if (row.kind === 'skill') {
+      // Drop tutorial rows that were wrongly stored under skills during an earlier import.
+      if (payloadKind === 'tutorial') continue;
+      skills.push(item);
+    } else if (row.kind === 'example') examples.push(item);
+    else if (row.kind === 'tutorial') tutorials.push(item);
+    else if (row.kind === 'collection') collections.push(item);
+  }
+
+  return c.json({
+    version: 1,
+    skills,
+    examples,
+    tutorials,
+    collections,
+    featured: meta?.featured ?? { shelves: [], makers: [], pins: [] },
+    news: meta?.news ?? [],
+    trusted: meta?.trusted ?? [],
+    trustedSigned: meta?.trustedSigned ?? null,
+    revoked: meta?.revoked ?? [],
+    replaced: meta?.replaced ?? {},
+  });
 });
 
 communityRoutes.get('/v1/community/stats', async (c) => {
@@ -34,30 +92,73 @@ communityRoutes.get('/v1/community/stats', async (c) => {
   return c.json(payload);
 });
 
-/**
- * Skill/plugin file manifests still live on OpenFilm's blob host.
- * Proxy so a desktop pointed at local FilmGo can install catalog entries.
- */
-communityRoutes.get('/v1/community/skills/:owner/:name', async (c) => {
-  const owner = c.req.param('owner');
-  const name = c.req.param('name');
-  const version = c.req.query('version');
-  const qs = version ? `?version=${encodeURIComponent(version)}` : '';
-  const url = `${MIRROR}/v1/community/skills/${encodeURIComponent(owner)}/${encodeURIComponent(name)}${qs}`;
+async function resolveSource(kind: 'skill' | 'example' | 'tutorial', owner: string, slug: string) {
+  const res = await query<{ source_owner: string | null; source_slug: string | null; owner_name: string; payload: unknown }>(
+    `SELECT e.source_owner, e.source_slug, p.name AS owner_name, e.payload
+     FROM community_entries e
+     JOIN community_profiles p ON p.member_id = e.owner_id
+     WHERE e.kind = $1 AND lower(e.slug) = lower($2)
+     LIMIT 1`,
+    [kind, slug],
+  );
+  const row = res.rows[0];
+  if (row) {
+    const payload = row.payload && typeof row.payload === 'object' ? (row.payload as Record<string, unknown>) : {};
+    const github = typeof payload.repo === 'string'
+      ? /^https:\/\/github\.com\/([\w.-]+)\//i.exec(payload.repo)?.[1]
+      : null;
+    return {
+      owner: row.source_owner || github || row.owner_name || owner,
+      slug: row.source_slug || slug,
+      github: github || null,
+    };
+  }
+  return { owner, slug, github: null as string | null };
+}
+
+async function mirrorSkill(owner: string, slug: string, qs: string) {
+  const url = `${MIRROR}/v1/community/skills/${encodeURIComponent(owner)}/${encodeURIComponent(slug)}${qs}`;
   const res = await fetch(url, {
     headers: { accept: 'application/json' },
     signal: AbortSignal.timeout(60_000),
   });
-  const body = await res.text();
+  return res;
+}
+
+/**
+ * Skill/plugin file manifests still live on the upstream blob host.
+ * Proxy using the entry's source_owner/source_slug while FilmGo owns the listing.
+ */
+communityRoutes.get('/v1/community/skills/:owner/:name', async (c) => {
+  const owner = c.req.param('owner');
+  const name = c.req.param('name');
+  const src = await resolveSource('skill', owner, name);
+  const version = c.req.query('version');
+  const qs = version ? `?version=${encodeURIComponent(version)}` : '';
+  const candidates = [...new Set([src.owner, src.github, owner, 'openfilm'].filter(Boolean))] as string[];
+  let res: Response | null = null;
+  for (const who of candidates) {
+    res = await mirrorSkill(who, src.slug, qs);
+    if (res.ok) break;
+  }
+  const body = await (res ?? new Response('{"error":"not_found"}', { status: 404 })).text();
   return new Response(body, {
-    status: res.status,
-    headers: { 'content-type': res.headers.get('content-type') || 'application/json' },
+    status: res?.status ?? 404,
+    headers: { 'content-type': 'application/json' },
   });
 });
 
 communityRoutes.get('/v1/community/versions', async (c) => {
-  const entry = c.req.query('entry');
+  let entry = c.req.query('entry');
   if (!entry) throw new HttpError(400, 'entry required');
+  const m = /^(skill|example|tutorial|pack):([^/]+)\/(.+)$/i.exec(entry);
+  if (m) {
+    const kind = m[1]!.toLowerCase() === 'pack' ? 'skill' : (m[1]!.toLowerCase() as 'skill' | 'example' | 'tutorial');
+    if (kind === 'skill' || kind === 'example' || kind === 'tutorial') {
+      const src = await resolveSource(kind, m[2]!, m[3]!);
+      entry = `${m[1]!.toLowerCase()}:${src.owner}/${src.slug}`;
+    }
+  }
   const url = `${MIRROR}/v1/community/versions?entry=${encodeURIComponent(entry)}`;
   const res = await fetch(url, {
     headers: { accept: 'application/json' },
@@ -71,7 +172,7 @@ communityRoutes.get('/v1/community/versions', async (c) => {
 });
 
 /**
- * Film posters / tutorial covers: OpenFilm answers with a short-lived 302 to the CDN.
+ * Film posters / tutorial covers: upstream answers with a short-lived 302 to the CDN.
  * Desktop builds these URLs against the local API (`hostedAddress`), so we mirror the hop.
  */
 async function mirrorRedirect(path: string) {
@@ -107,23 +208,27 @@ async function mirrorJson(path: string, timeoutMs = 60_000) {
 
 communityRoutes.get('/v1/community/films/:owner/:name/poster', async (c) => {
   const { owner, name } = c.req.param();
-  return mirrorRedirect(`/v1/community/films/${encodeURIComponent(owner)}/${encodeURIComponent(name)}/poster`);
+  const src = await resolveSource('example', owner, name);
+  return mirrorRedirect(`/v1/community/films/${encodeURIComponent(src.owner)}/${encodeURIComponent(src.slug)}/poster`);
 });
 
 communityRoutes.get('/v1/community/films/:owner/:name', async (c) => {
   const { owner, name } = c.req.param();
-  return mirrorJson(`/v1/community/films/${encodeURIComponent(owner)}/${encodeURIComponent(name)}`);
+  const src = await resolveSource('example', owner, name);
+  return mirrorJson(`/v1/community/films/${encodeURIComponent(src.owner)}/${encodeURIComponent(src.slug)}`);
 });
 
 communityRoutes.get('/v1/community/tutorials/:owner/:name/cover', async (c) => {
   const { owner, name } = c.req.param();
-  return mirrorRedirect(`/v1/community/tutorials/${encodeURIComponent(owner)}/${encodeURIComponent(name)}/cover`);
+  const src = await resolveSource('tutorial', owner, name);
+  return mirrorRedirect(`/v1/community/tutorials/${encodeURIComponent(src.owner)}/${encodeURIComponent(src.slug)}/cover`);
 });
 
 communityRoutes.get('/v1/community/tutorials/:owner/:name', async (c) => {
   const { owner, name } = c.req.param();
+  const src = await resolveSource('tutorial', owner, name);
   const qs = new URL(c.req.url).search;
-  return mirrorJson(`/v1/community/tutorials/${encodeURIComponent(owner)}/${encodeURIComponent(name)}${qs}`);
+  return mirrorJson(`/v1/community/tutorials/${encodeURIComponent(src.owner)}/${encodeURIComponent(src.slug)}${qs}`);
 });
 
 function normalizeName(raw: string) {
@@ -158,9 +263,24 @@ function profileRow(row: {
   };
 }
 
+async function filmGoProfileJson() {
+  const res = await query(
+    `SELECT p.*, 
+      (SELECT COUNT(*) FROM community_follows f WHERE f.following_id = p.member_id) AS followers,
+      (SELECT COUNT(*) FROM community_follows f WHERE f.follower_id = p.member_id) AS following
+     FROM community_profiles p WHERE lower(p.name) = 'filmgo' LIMIT 1`,
+  );
+  if (res.rowCount) return profileRow(res.rows[0] as never);
+  return { name: 'filmgo', displayName: 'FilmGo', bio: 'FilmGo cloud community', avatar: null, followers: 0, following: 0 };
+}
+
 communityRoutes.get('/v1/community/profiles/openfilm', async (c) => {
-  // Capability probe used by desktop community-share.mjs
-  return c.json({ profile: { name: 'filmgo', displayName: 'FilmGo', bio: 'FilmGo cloud community' } });
+  // Capability probe used by desktop community-share.mjs — FilmGo is the sole community identity.
+  return c.json({ profile: await filmGoProfileJson() });
+});
+
+communityRoutes.get('/v1/community/profiles/filmgo', async (c) => {
+  return c.json({ profile: await filmGoProfileJson() });
 });
 
 communityRoutes.get('/v1/community/profile', requireApiKey, async (c) => {
@@ -247,6 +367,9 @@ communityRoutes.put('/v1/community/profile', requireApiKey, async (c) => {
 communityRoutes.get('/v1/community/profiles/:name', optionalMember, async (c) => {
   try {
     const name = normalizeName(c.req.param('name'));
+    if (name === 'openfilm' || name === 'filmgo') {
+      return c.json({ profile: await filmGoProfileJson() });
+    }
     const res = await query(
       `SELECT p.*, 
         (SELECT COUNT(*) FROM community_follows f WHERE f.following_id = p.member_id) AS followers,
