@@ -62,4 +62,18 @@ export const config = {
   otpEcho: process.env.OTP_ECHO === '1' || !Boolean(process.env.SMTP_USER?.trim() && process.env.SMTP_PASSWORD?.trim()),
   otpTtlSeconds: num('OTP_TTL_SECONDS', 600),
   otpResendSeconds: num('OTP_RESEND_SECONDS', 60),
+  /**
+   * Desktop Pi agent calls `{PUBLIC_URL}/v1/agent/chat/completions` (OpenAI-compatible).
+   * Without these, the catalog stays empty so Studio does not offer a dead cloud model
+   * (local / own-key models still work). Set both to enable the cloud agent slot.
+   */
+  agentLlm: {
+    baseUrl: (process.env.AGENT_LLM_BASE_URL || '').replace(/\/$/, ''),
+    apiKey: process.env.AGENT_LLM_API_KEY || '',
+    /** Upstream model id when the desktop asks for `xfilm/default` (or any catalog id). */
+    model: process.env.AGENT_LLM_MODEL || '',
+    offerId: process.env.AGENT_LLM_OFFER_ID || 'xfilm/default',
+    offerName: process.env.AGENT_LLM_OFFER_NAME || 'xfilm Default',
+    contextLength: num('AGENT_LLM_CONTEXT_LENGTH', 128_000),
+  },
 };

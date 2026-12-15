@@ -16,6 +16,7 @@ services:
       interval: 5s
       timeout: 5s
       retries: 10
+    restart: unless-stopped
 
   redis:
     image: redis:7-alpine
@@ -28,6 +29,7 @@ services:
       interval: 5s
       timeout: 3s
       retries: 10
+    restart: unless-stopped
 
   minio:
     image: minio/minio:latest
@@ -40,6 +42,7 @@ services:
       - "127.0.0.1:9021:9001"
     volumes:
       - xfilm-minio-data:/data
+    restart: unless-stopped
   minio-init:
     image: minio/mc:latest
     depends_on:

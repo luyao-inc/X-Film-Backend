@@ -3,6 +3,7 @@ import { deleteCookie } from 'hono/cookie';
 import { query } from '../../db/pool.ts';
 import { HttpError, jsonError } from '../../lib/errors.ts';
 import { requireApiKey, requireMember } from '../auth/middleware.ts';
+import { agentModelCatalog, proxyAgentChatCompletions } from './agent-llm.ts';
 
 export const accountRoutes = new Hono();
 
@@ -274,10 +275,8 @@ accountRoutes.get('/api/account/usage', requireMember, async (c) => {
 });
 
 /* Desktop openfilm-agent reads `body.data` (OpenAI-style), not `body.models`. */
-accountRoutes.get('/v1/agent/models', requireApiKey, async (c) => {
-  const data = [
-    { id: 'xfilm/default', name: 'xfilm Default', context_length: 128_000 },
-  ];
-  return c.json({ default: data[0]!.id, data });
-});
+accountRoutes.get('/v1/agent/models', requireApiKey, async (c) => c.json(agentModelCatalog()));
+
+/* Pi / quickAsk: `{baseUrl}/chat/completions` — must exist or Studio shows raw "404 404 Not Found". */
+accountRoutes.post('/v1/agent/chat/completions', requireApiKey, (c) => proxyAgentChatCompletions(c));
 
