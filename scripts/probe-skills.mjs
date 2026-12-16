@@ -5,7 +5,7 @@ const root = new URL('..', import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '
 const sql = `SELECT slug, COALESCE(source_owner,''), COALESCE(payload->>'via',''), CASE WHEN payload ? 'files' THEN 'files' ELSE 'nofiles' END, COALESCE(payload->>'kind','') FROM community_entries WHERE kind='skill' ORDER BY slug`;
 const rows = execFileSync(
   'docker',
-  ['compose', 'exec', '-T', 'postgres', 'psql', '-U', 'filmgo', '-d', 'filmgo', '-t', '-A', '-c', sql],
+  ['compose', 'exec', '-T', 'postgres', 'psql', '-U', 'xfilm', '-d', 'xfilm', '-t', '-A', '-c', sql],
   { cwd: root, encoding: 'utf8' },
 )
   .trim()
@@ -17,7 +17,7 @@ for (const row of rows) {
   const [slug, source, via, files, kind] = row.split('|');
   let code = 'err';
   try {
-    const res = await fetch(`http://127.0.0.1:5300/v1/community/skills/filmgo/${encodeURIComponent(slug)}`, {
+    const res = await fetch(`http://127.0.0.1:5300/v1/community/skills/xfilm/${encodeURIComponent(slug)}`, {
       signal: AbortSignal.timeout(30_000),
     });
     code = String(res.status);

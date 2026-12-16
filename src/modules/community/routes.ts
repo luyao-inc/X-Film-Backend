@@ -322,28 +322,28 @@ function profileRow(row: {
   };
 }
 
-async function filmGoProfileJson() {
+async function xfilmProfileJson() {
   const res = await query(
     `SELECT p.*, 
       (SELECT COUNT(*) FROM community_follows f WHERE f.following_id = p.member_id) AS followers,
       (SELECT COUNT(*) FROM community_follows f WHERE f.follower_id = p.member_id) AS following
-     FROM community_profiles p WHERE lower(p.name) = 'filmgo' LIMIT 1`,
+     FROM community_profiles p WHERE lower(p.name) IN ('xfilm', 'filmgo') ORDER BY CASE lower(p.name) WHEN 'xfilm' THEN 0 ELSE 1 END LIMIT 1`,
   );
   if (res.rowCount) return profileRow(res.rows[0] as never);
-  return { name: 'filmgo', displayName: 'xfilm', bio: 'xfilm cloud community', avatar: null, followers: 0, following: 0 };
+  return { name: 'xfilm', displayName: 'xfilm', bio: 'xfilm cloud community', avatar: null, followers: 0, following: 0 };
 }
 
 communityRoutes.get('/v1/community/profiles/openfilm', async (c) => {
   // Capability probe used by desktop community-share.mjs — xfilm is the sole community identity.
-  return c.json({ profile: await filmGoProfileJson() });
+  return c.json({ profile: await xfilmProfileJson() });
 });
 
 communityRoutes.get('/v1/community/profiles/filmgo', async (c) => {
-  return c.json({ profile: await filmGoProfileJson() });
+  return c.json({ profile: await xfilmProfileJson() });
 });
 
 communityRoutes.get('/v1/community/profiles/xfilm', async (c) => {
-  return c.json({ profile: await filmGoProfileJson() });
+  return c.json({ profile: await xfilmProfileJson() });
 });
 
 communityRoutes.get('/v1/community/profile', requireApiKey, async (c) => {
@@ -431,7 +431,7 @@ communityRoutes.get('/v1/community/profiles/:name', optionalMember, async (c) =>
   try {
     const name = normalizeName(c.req.param('name'));
     if (name === 'openfilm' || name === 'filmgo' || name === 'xfilm') {
-      return c.json({ profile: await filmGoProfileJson() });
+      return c.json({ profile: await xfilmProfileJson() });
     }
     const res = await query(
       `SELECT p.*, 

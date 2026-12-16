@@ -182,11 +182,11 @@ export async function sendVerificationEmail(to: string, code: string): Promise<v
   const session = await SmtpSession.connect(cfg.host, cfg.port, implicitTls);
   try {
     await session.expect(220);
-    await session.command('EHLO filmgo.local', 250);
+    await session.command('EHLO xfilm.local', 250);
     if (!implicitTls) {
       await session.command('STARTTLS', 220);
       await session.upgradeTls(cfg.host);
-      await session.command('EHLO filmgo.local', 250);
+      await session.command('EHLO xfilm.local', 250);
     }
     await session.command('AUTH LOGIN', 334);
     await session.command(Buffer.from(cfg.user, 'utf8').toString('base64'), 334);

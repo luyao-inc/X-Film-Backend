@@ -25,7 +25,7 @@ adminRoutes.post('/api/admin/login', async (c) => {
       `INSERT INTO admin_sessions (token_hash, admin_id, created_at, expires_at) VALUES ($1,$2,$3,$4)`,
       [sha256(token), row.id, now(), now() + config.sessionTtlDays * 24 * 60 * 60 * 1000],
     );
-    setCookie(c, 'filmgo_admin', token, {
+    setCookie(c, 'xfilm_admin', token, {
       httpOnly: true,
       sameSite: 'Lax',
       path: '/',
@@ -38,7 +38,7 @@ adminRoutes.post('/api/admin/login', async (c) => {
 });
 
 adminRoutes.post('/api/admin/logout', async (c) => {
-  deleteCookie(c, 'filmgo_admin', { path: '/' });
+  deleteCookie(c, 'xfilm_admin', { path: '/' });
   return c.json({ ok: true });
 });
 

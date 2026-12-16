@@ -12,7 +12,7 @@ import { optionalMember, requireMember } from './middleware.ts';
 export const authRoutes = new Hono();
 
 function sessionCookie(c: Parameters<typeof setCookie>[0], token: string, days = config.sessionTtlDays) {
-  setCookie(c, 'filmgo_session', token, {
+  setCookie(c, 'xfilm_session', token, {
     httpOnly: true,
     sameSite: 'Lax',
     path: '/',
@@ -216,7 +216,7 @@ authRoutes.post('/api/account/login', async (c) => {
 authRoutes.post('/api/account/logout', async (c) => {
   const token = c.req.header('authorization')?.replace(/^Bearer\s+/i, '') || undefined;
   // cookie cleared either way
-  deleteCookie(c, 'filmgo_session', { path: '/' });
+  deleteCookie(c, 'xfilm_session', { path: '/' });
   if (token) await query('DELETE FROM member_sessions WHERE token_hash = $1', [sha256(token)]);
   return c.json({ ok: true });
 });

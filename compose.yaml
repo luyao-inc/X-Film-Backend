@@ -4,15 +4,15 @@ services:
   postgres:
     image: postgres:16-alpine
     environment:
-      POSTGRES_USER: filmgo
-      POSTGRES_PASSWORD: filmgo
-      POSTGRES_DB: filmgo
+      POSTGRES_USER: xfilm
+      POSTGRES_PASSWORD: xfilm
+      POSTGRES_DB: xfilm
     ports:
       - "127.0.0.1:5437:5432"
     volumes:
       - xfilm-pg-data:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U filmgo -d filmgo"]
+      test: ["CMD-SHELL", "pg_isready -U xfilm -d xfilm"]
       interval: 5s
       timeout: 5s
       retries: 10
@@ -35,8 +35,8 @@ services:
     image: minio/minio:latest
     command: server /data --console-address ":9001"
     environment:
-      MINIO_ROOT_USER: filmgominio
-      MINIO_ROOT_PASSWORD: filmgominio123
+      MINIO_ROOT_USER: xfilmminio
+      MINIO_ROOT_PASSWORD: xfilmminio123
     ports:
       - "127.0.0.1:9020:9000"
       - "127.0.0.1:9021:9001"
@@ -50,11 +50,11 @@ services:
     entrypoint: >
       /bin/sh -c "
       for i in 1 2 3 4 5 6 7 8 9 10; do
-        mc alias set local http://minio:9000 filmgominio filmgominio123 && break;
+        mc alias set local http://minio:9000 xfilmminio xfilmminio123 && break;
         sleep 2;
       done;
-      mc mb -p local/filmgo || true;
-      mc anonymous set download local/filmgo || true;
+      mc mb -p local/xfilm || true;
+      mc anonymous set download local/xfilm || true;
       exit 0;
       "
 
@@ -74,14 +74,14 @@ services:
       PUBLIC_URL: http://127.0.0.1:5300
       FRONT_URL: http://127.0.0.1:5310
       USE_PGLITE: "0"
-      DATABASE_URL: postgres://filmgo:filmgo@postgres:5432/filmgo
+      DATABASE_URL: postgres://xfilm:xfilm@postgres:5432/xfilm
       REDIS_URL: redis://redis:6379
       S3_ENDPOINT: http://minio:9000
       S3_REGION: us-east-1
-      S3_ACCESS_KEY: filmgominio
-      S3_SECRET_KEY: filmgominio123
-      S3_BUCKET: filmgo
-      S3_PUBLIC_URL: http://127.0.0.1:9020/filmgo
+      S3_ACCESS_KEY: xfilmminio
+      S3_SECRET_KEY: xfilmminio123
+      S3_BUCKET: xfilm
+      S3_PUBLIC_URL: http://127.0.0.1:9020/xfilm
       ADMIN_USERNAME: admin
       ADMIN_PASSWORD: admin888
       ELEVENLABS_API_KEY: ${ELEVENLABS_API_KEY:-}

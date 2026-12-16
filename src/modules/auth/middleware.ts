@@ -108,12 +108,12 @@ export async function resolveMember(c: {
 }
 
 export const optionalMember = createMiddleware(async (c, next) => {
-  await resolveMember(c, getCookie(c, 'filmgo_session'));
+  await resolveMember(c, getCookie(c, 'xfilm_session'));
   await next();
 });
 
 export const requireMember = createMiddleware(async (c, next) => {
-  await resolveMember(c, getCookie(c, 'filmgo_session'));
+  await resolveMember(c, getCookie(c, 'xfilm_session'));
   if (!c.get('member')) throw new HttpError(401, 'Sign in required');
   await next();
 });
@@ -130,7 +130,7 @@ export const requireApiKey = createMiddleware(async (c, next) => {
 export const requireAdmin = createMiddleware(async (c, next) => {
   const auth = c.req.header('authorization');
   const bearer = auth?.startsWith('Bearer ') ? auth.slice(7).trim() : '';
-  const cookie = getCookie(c, 'filmgo_admin') || bearer;
+  const cookie = getCookie(c, 'xfilm_admin') || bearer;
   if (!cookie) throw new HttpError(401, 'Admin sign in required');
   const hash = sha256(cookie);
   const res = await query<{ admin_id: string; username: string; expires_at: string }>(

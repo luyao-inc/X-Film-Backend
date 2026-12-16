@@ -105,7 +105,7 @@ accountRoutes.post('/api/account/delete', requireMember, async (c) => {
     ]);
     await query(`DELETE FROM member_sessions WHERE member_id = $1`, [member.memberId]);
     await query(`DELETE FROM members WHERE id = $1`, [member.memberId]);
-    deleteCookie(c, 'filmgo_session', { path: '/' });
+    deleteCookie(c, 'xfilm_session', { path: '/' });
     return c.json({ ok: true });
   } catch (e) {
     return jsonError(c, e);

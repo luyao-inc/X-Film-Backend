@@ -2,13 +2,13 @@
  * Import an upstream community index into xfilm's relational tables.
  *
  * Authors are always real members (community_profiles). This environment uses a
- * single community identity: xfilm (`filmgo`), preferably bound to
+ * single community identity: xfilm, preferably bound to
  * 994052848@qq.com when that account exists.
  *
  * Upstream mirror is an import source only — not the live author store.
  *
  * Usage:
- *   DATABASE_URL=postgres://filmgo:filmgo@127.0.0.1:5437/filmgo USE_PGLITE=0 pnpm db:seed-community -- --force
+ *   DATABASE_URL=postgres://xfilm:xfilm@127.0.0.1:5437/xfilm USE_PGLITE=0 pnpm db:seed-community -- --force
  */
 import { config } from '../config.ts';
 import { closeDb, exec, query } from './pool.ts';
@@ -23,9 +23,9 @@ const LIBRARY_MIRROR = (process.env.OPENFILM_LIBRARY_MIRROR || 'https://openfilm
 const META_ID = 'meta';
 const STATS_ID = 'stats';
 const LIBRARY_ID = 'library-v2';
-const FILMGO_EMAIL = (process.env.FILMGO_COMMUNITY_EMAIL || '994052848@qq.com').trim().toLowerCase();
-const FILMGO_HANDLE = 'filmgo';
-const FILMGO_DISPLAY = 'xfilm';
+const XFILM_EMAIL = (process.env.XFILM_COMMUNITY_EMAIL || process.env.FILMGO_COMMUNITY_EMAIL || '994052848@qq.com').trim().toLowerCase();
+const XFILM_HANDLE = 'xfilm';
+const XFILM_DISPLAY = 'xfilm';
 
 type Json = Record<string, unknown>;
 
@@ -59,30 +59,32 @@ async function fetchJson(path: string) {
 }
 
 /** Prefer the signed-in production account; otherwise create a system xfilm member. */
-export async function ensureFilmGoMember(): Promise<{ memberId: string; handle: string }> {
+export async function ensureXfilmMember(): Promise<{ memberId: string; handle: string }> {
   const at = now();
-  const byEmail = await query<{ id: string }>(`SELECT id FROM members WHERE lower(email) = lower($1)`, [FILMGO_EMAIL]);
+  const byEmail = await query<{ id: string }>(`SELECT id FROM members WHERE lower(email) = lower($1)`, [XFILM_EMAIL]);
   let memberId = byEmail.rows[0]?.id;
 
-  // Free the public handle if another member already holds it.
-  await query(`UPDATE members SET username = NULL WHERE lower(username) = lower($1) AND id <> COALESCE($2, '')`, [
-    FILMGO_HANDLE,
-    memberId ?? '',
-  ]);
+  // Free the public handle (and legacy filmgo) if another member already holds it.
+  for (const handle of [XFILM_HANDLE, 'filmgo']) {
+    await query(`UPDATE members SET username = NULL WHERE lower(username) = lower($1) AND id <> COALESCE($2, '')`, [
+      handle,
+      memberId ?? '',
+    ]);
+  }
 
   if (memberId) {
     await query(`UPDATE members SET display_name = $2, username = $3 WHERE id = $1`, [
       memberId,
-      FILMGO_DISPLAY,
-      FILMGO_HANDLE,
+      XFILM_DISPLAY,
+      XFILM_HANDLE,
     ]);
   } else {
     const byHandle = await query<{ id: string }>(
       `SELECT m.id FROM members m
        LEFT JOIN community_profiles p ON p.member_id = m.id
-       WHERE lower(m.username) = lower($1) OR lower(p.name) = lower($1)
+       WHERE lower(m.username) IN (lower($1), 'filmgo') OR lower(p.name) IN (lower($1), 'filmgo')
        LIMIT 1`,
-      [FILMGO_HANDLE],
+      [XFILM_HANDLE],
     );
     memberId = byHandle.rows[0]?.id;
     if (!memberId) {
@@ -90,24 +92,26 @@ export async function ensureFilmGoMember(): Promise<{ memberId: string; handle: 
       await query(
         `INSERT INTO members (id, email, password_hash, display_name, username, credits, created_at, last_login_at)
          VALUES ($1,$2,$3,$4,$5,100,$6,$6)`,
-        [memberId, FILMGO_EMAIL, hashPassword(randomToken(24)), FILMGO_DISPLAY, FILMGO_HANDLE, at],
+        [memberId, XFILM_EMAIL, hashPassword(randomToken(24)), XFILM_DISPLAY, XFILM_HANDLE, at],
       );
     } else {
       await query(`UPDATE members SET display_name = $2, username = $3, email = COALESCE(email, $4) WHERE id = $1`, [
         memberId,
-        FILMGO_DISPLAY,
-        FILMGO_HANDLE,
-        FILMGO_EMAIL,
+        XFILM_DISPLAY,
+        XFILM_HANDLE,
+        XFILM_EMAIL,
       ]);
     }
   }
 
-  // Free the handle if another profile holds it.
-  await query(`UPDATE community_profiles SET name = $2 WHERE lower(name) = lower($1) AND member_id <> $3`, [
-    FILMGO_HANDLE,
-    `retired-${FILMGO_HANDLE}-${Date.now().toString(36)}`,
-    memberId,
-  ]);
+  // Free the handle if another profile holds it (including legacy filmgo).
+  for (const handle of [XFILM_HANDLE, 'filmgo']) {
+    await query(`UPDATE community_profiles SET name = $2 WHERE lower(name) = lower($1) AND member_id <> $3`, [
+      handle,
+      `retired-${handle}-${Date.now().toString(36)}`,
+      memberId,
+    ]);
+  }
 
   await query(
     `INSERT INTO community_profiles
@@ -118,11 +122,14 @@ export async function ensureFilmGoMember(): Promise<{ memberId: string; handle: 
        display_name = EXCLUDED.display_name,
        headline = EXCLUDED.headline,
        updated_at = EXCLUDED.updated_at`,
-    [memberId, FILMGO_HANDLE, FILMGO_DISPLAY, 'xfilm cloud community', 'xfilm', at],
+    [memberId, XFILM_HANDLE, XFILM_DISPLAY, 'xfilm cloud community', 'xfilm', at],
   );
 
-  return { memberId, handle: FILMGO_HANDLE };
+  return { memberId, handle: XFILM_HANDLE };
 }
+
+/** @deprecated use ensureXfilmMember */
+export const ensureFilmGoMember = ensureXfilmMember;
 
 function asArray(v: unknown): Json[] {
   return Array.isArray(v) ? (v.filter((x) => x && typeof x === 'object') as Json[]) : [];
@@ -140,7 +147,7 @@ function rewriteOwnerFields(entry: Json, handle: string, kind?: string): Json {
   return next;
 }
 
-/** Map `owner/name` stats onto `@filmgo/name` (merge counts when several upstream authors share a slug). */
+/** Map `owner/name` stats onto `@xfilm/name` (merge counts when several upstream authors share a slug). */
 function rewriteStats(raw: unknown, handle: string, knownSlugs: Set<string>): unknown {
   if (!raw || typeof raw !== 'object') return { stats: {}, updated: new Date().toISOString() };
   const root = raw as Json;
@@ -308,7 +315,7 @@ async function upsertEntry(opts: {
 
 export async function seedCommunity(opts: { force?: boolean } = {}) {
   await ensureSchema();
-  const { memberId, handle } = await ensureFilmGoMember();
+  const { memberId, handle } = await ensureXfilmMember();
 
   if (!opts.force) {
     const existing = await query<{ n: string }>(`SELECT count(*)::text AS n FROM community_entries`);
