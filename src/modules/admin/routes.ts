@@ -25,9 +25,11 @@ adminRoutes.post('/api/admin/login', async (c) => {
       `INSERT INTO admin_sessions (token_hash, admin_id, created_at, expires_at) VALUES ($1,$2,$3,$4)`,
       [sha256(token), row.id, now(), now() + config.sessionTtlDays * 24 * 60 * 60 * 1000],
     );
+    const crossSite = /^https:\/\//i.test(config.frontUrl) && !/localhost|127\.0\.0\.1/i.test(config.frontUrl);
     setCookie(c, 'xfilm_admin', token, {
       httpOnly: true,
-      sameSite: 'Lax',
+      sameSite: crossSite ? 'None' : 'Lax',
+      secure: crossSite || config.publicUrl.startsWith('https:'),
       path: '/',
       maxAge: config.sessionTtlDays * 24 * 60 * 60,
     });

@@ -12,9 +12,11 @@ import { optionalMember, requireMember } from './middleware.ts';
 export const authRoutes = new Hono();
 
 function sessionCookie(c: Parameters<typeof setCookie>[0], token: string, days = config.sessionTtlDays) {
+  const crossSite = /^https:\/\//i.test(config.frontUrl) && !/localhost|127\.0\.0\.1/i.test(config.frontUrl);
   setCookie(c, 'xfilm_session', token, {
     httpOnly: true,
-    sameSite: 'Lax',
+    sameSite: crossSite ? 'None' : 'Lax',
+    secure: crossSite || config.publicUrl.startsWith('https:'),
     path: '/',
     maxAge: days * 24 * 60 * 60,
   });
