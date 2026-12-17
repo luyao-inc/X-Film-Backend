@@ -16,7 +16,13 @@ async function applyDelta(
   memberId: string,
   delta: number,
   reason: string,
-  meta: { refType?: string; refId?: string; actorType?: string; actorId?: string } = {},
+  meta: {
+    refType?: string;
+    refId?: string;
+    actorType?: string;
+    actorId?: string;
+    vendorCostCny?: number | null;
+  } = {},
 ) {
   const locked = await client.query<{ credits: string }>(
     'SELECT credits::text AS credits FROM members WHERE id = $1 FOR UPDATE',
@@ -31,8 +37,8 @@ async function applyDelta(
   await client.query('UPDATE members SET credits = $2 WHERE id = $1', [memberId, next]);
   await client.query(
     `INSERT INTO credit_ledger
-      (member_id, delta, balance_after, reason, ref_type, ref_id, actor_type, actor_id, created_at)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
+      (member_id, delta, balance_after, reason, ref_type, ref_id, actor_type, actor_id, vendor_cost_cny, created_at)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
     [
       memberId,
       delta,
@@ -42,6 +48,7 @@ async function applyDelta(
       meta.refId ?? null,
       meta.actorType ?? null,
       meta.actorId ?? null,
+      meta.vendorCostCny ?? null,
       now(),
     ],
   );
@@ -52,7 +59,13 @@ export async function chargeCredits(
   memberId: string,
   credits: number,
   reason: string,
-  meta: { refType?: string; refId?: string; actorType?: string; actorId?: string } = {},
+  meta: {
+    refType?: string;
+    refId?: string;
+    actorType?: string;
+    actorId?: string;
+    vendorCostCny?: number | null;
+  } = {},
 ) {
   if (credits <= 0) return getBalance(memberId);
   return withTransaction((client) => applyDelta(client, memberId, -credits, reason, meta));
@@ -62,7 +75,13 @@ export async function refundCredits(
   memberId: string,
   credits: number,
   reason: string,
-  meta: { refType?: string; refId?: string; actorType?: string; actorId?: string } = {},
+  meta: {
+    refType?: string;
+    refId?: string;
+    actorType?: string;
+    actorId?: string;
+    vendorCostCny?: number | null;
+  } = {},
 ) {
   if (credits <= 0) return getBalance(memberId);
   return withTransaction((client) => applyDelta(client, memberId, credits, reason, meta));

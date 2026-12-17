@@ -63,11 +63,13 @@ CREATE TABLE IF NOT EXISTS model_catalog (
   model_id TEXT NOT NULL,
   name TEXT NOT NULL,
   enabled BOOLEAN NOT NULL DEFAULT TRUE,
-  billing TEXT NOT NULL DEFAULT 'per_call' CHECK (billing IN ('per_call', 'per_1k_chars', 'per_second')),
+  billing TEXT NOT NULL DEFAULT 'per_call'
+    CHECK (billing IN ('per_call', 'per_1k_chars', 'per_1k_tokens', 'per_second')),
   credit_rate NUMERIC(14, 6) NOT NULL DEFAULT 1,
   clones TEXT CHECK (clones IS NULL OR clones IN ('also', 'only')),
   dialogue BOOLEAN NOT NULL DEFAULT FALSE,
   spec JSONB,
+  vendor_pricing JSONB,
   sort_order INT NOT NULL DEFAULT 0,
   created_at BIGINT NOT NULL,
   UNIQUE (verb, provider, model_id)
@@ -82,6 +84,37 @@ CREATE TABLE IF NOT EXISTS platform_keys (
   updated_at BIGINT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS platform_defaults (
+  verb TEXT PRIMARY KEY,
+  provider TEXT NOT NULL,
+  model_id TEXT NOT NULL,
+  updated_at BIGINT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS system_settings (
+  id TEXT PRIMARY KEY DEFAULT 'default',
+  payload JSONB NOT NULL DEFAULT '{}'::jsonb,
+  updated_at BIGINT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS vendor_model_price_snapshots (
+  id SERIAL PRIMARY KEY,
+  model_id TEXT NOT NULL,
+  vendor TEXT NOT NULL,
+  unit TEXT NOT NULL DEFAULT '',
+  price_official TEXT NOT NULL DEFAULT '',
+  cny_approx TEXT NOT NULL DEFAULT '',
+  scenario TEXT NOT NULL DEFAULT '',
+  source TEXT NOT NULL DEFAULT '',
+  note TEXT,
+  fx_usd_cny NUMERIC(10, 4),
+  fingerprint TEXT NOT NULL,
+  payload JSONB NOT NULL,
+  fetched_at BIGINT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_vendor_price_snapshots_model
+  ON vendor_model_price_snapshots(model_id, fetched_at DESC);
+
 CREATE TABLE IF NOT EXISTS credit_ledger (
   id SERIAL PRIMARY KEY,
   member_id TEXT NOT NULL REFERENCES members(id) ON DELETE CASCADE,
@@ -92,6 +125,7 @@ CREATE TABLE IF NOT EXISTS credit_ledger (
   ref_id TEXT,
   actor_type TEXT,
   actor_id TEXT,
+  vendor_cost_cny NUMERIC(14, 6),
   created_at BIGINT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_credit_ledger_member ON credit_ledger(member_id, created_at DESC);

@@ -1,13 +1,14 @@
 /**
- * Minimal SMTP client for member OTP emails (ported from zeflow-studio-backend).
- * AUTH LOGIN over STARTTLS (587) or implicit TLS (465).
+ * OTP email delivery:
+ * - Prefer Resend HTTPS API when RESEND_API_KEY is set (works on Render free tier; SMTP ports are blocked there).
+ * - Else AUTH LOGIN SMTP over STARTTLS (587) or implicit TLS (465) for local / paid hosts.
  */
 import { connect as tlsConnect } from 'node:tls';
 import { createConnection } from 'node:net';
 import { config } from '../config.ts';
 
 export function isSmtpConfigured(): boolean {
-  return Boolean(config.smtp.user && config.smtp.password);
+  return Boolean(config.resendApiKey) || Boolean(config.smtp.user && config.smtp.password);
 }
 
 function encodeSubject(subject: string): string {
@@ -54,6 +55,37 @@ function otpEmailHtml(code: string): { subject: string; html: string } {
 </body>
 </html>`,
   };
+}
+
+function fromAddress(): string {
+  const email = config.smtp.fromEmail || (config.resendApiKey ? 'onboarding@resend.dev' : '');
+  const name = config.smtp.fromName || 'xfilm';
+  if (!email) throw new Error('SMTP_FROM_EMAIL (or Resend default onboarding@resend.dev) is required to send mail');
+  return `${name} <${email}>`;
+}
+
+async function sendViaResend(to: string, code: string): Promise<void> {
+  const { subject, html } = otpEmailHtml(code);
+  const res = await fetch('https://api.resend.com/emails', {
+    method: 'POST',
+    headers: {
+      authorization: `Bearer ${config.resendApiKey}`,
+      'content-type': 'application/json',
+    },
+    body: JSON.stringify({
+      from: fromAddress(),
+      to: [to],
+      subject,
+      html,
+    }),
+    signal: AbortSignal.timeout(30_000),
+  });
+  const body = await res.json().catch(() => ({})) as { message?: string; name?: string; id?: string };
+  if (!res.ok) {
+    const detail = body.message || body.name || `HTTP ${res.status}`;
+    throw new Error(`Resend 发信失败: ${detail}`);
+  }
+  process.stdout.write(`[mail] resend ok id=${body.id ?? '?'} to=${to}\n`);
 }
 
 class SmtpSession {
@@ -158,17 +190,11 @@ class SmtpSession {
   }
 }
 
-export async function sendVerificationEmail(to: string, code: string): Promise<void> {
-  if (!isSmtpConfigured()) {
-    process.stdout.write(`[smtp] not configured — code for ${to}: ${code}\n`);
-    return;
-  }
-
+async function sendViaSmtp(to: string, code: string): Promise<void> {
   const cfg = config.smtp;
   const { subject, html } = otpEmailHtml(code);
-  const fromHeader = `${cfg.fromName} <${cfg.fromEmail}>`;
   const message = [
-    `From: ${fromHeader}`,
+    `From: ${fromAddress()}`,
     `To: ${to}`,
     `Subject: ${encodeSubject(subject)}`,
     'MIME-Version: 1.0',
@@ -200,4 +226,16 @@ export async function sendVerificationEmail(to: string, code: string): Promise<v
   } finally {
     session.end();
   }
+}
+
+export async function sendVerificationEmail(to: string, code: string): Promise<void> {
+  if (config.resendApiKey) {
+    await sendViaResend(to, code);
+    return;
+  }
+  if (config.smtp.user && config.smtp.password) {
+    await sendViaSmtp(to, code);
+    return;
+  }
+  process.stdout.write(`[mail] not configured — code for ${to}: ${code}\n`);
 }

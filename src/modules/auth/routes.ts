@@ -70,22 +70,32 @@ authRoutes.post('/api/account/email/start', async (c) => {
     );
     await cache.del(otpAttemptsKey(email));
 
-    try {
-      await sendVerificationEmail(email, code);
-    } catch (err) {
-      await cache.del(otpCodeKey(email));
-      await cache.del(otpCooldownKey(email));
-      throw new HttpError(502, err instanceof Error ? err.message : '邮件发送失败');
-    }
-
-    if (config.otpEcho || !isSmtpConfigured()) {
+    /* OTP_ECHO=1: always return debugCode (Render free blocks SMTP). Mail is best-effort. */
+    if (config.otpEcho) {
+      try {
+        if (isSmtpConfigured()) await sendVerificationEmail(email, code);
+      } catch (err) {
+        console.warn(`[otp] mail skipped (echo mode): ${err instanceof Error ? err.message : err}`);
+      }
       console.log(`[otp] ${email} → ${code}`);
+    } else {
+      try {
+        await sendVerificationEmail(email, code);
+      } catch (err) {
+        await cache.del(otpCodeKey(email));
+        await cache.del(otpCoolKey(email));
+        throw new HttpError(502, err instanceof Error ? err.message : '邮件发送失败');
+      }
     }
 
     return c.json({
       ok: true,
       resendAfter: config.otpResendSeconds,
-      message: isSmtpConfigured() ? '验证码已发送到邮箱' : '验证码已生成（开发模式）',
+      message: config.otpEcho
+        ? '验证码已生成（开发回显）'
+        : isSmtpConfigured()
+          ? '验证码已发送到邮箱'
+          : '验证码已生成（开发模式）',
       ...(config.otpEcho ? { debugCode: code } : {}),
     });
   } catch (e) {

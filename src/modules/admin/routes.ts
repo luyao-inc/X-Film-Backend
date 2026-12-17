@@ -6,6 +6,20 @@ import { id, now, randomToken, sha256, verifyPassword } from '../../lib/crypto.t
 import { HttpError, jsonError } from '../../lib/errors.ts';
 import { adjustCredits } from '../billing/wallet.ts';
 import { requireAdmin } from '../auth/middleware.ts';
+import { CLOUD_PROVIDERS, SERVICE_VERBS } from '../providers/catalog.ts';
+import { listedAdapters } from '../providers/router.ts';
+import {
+  readSystemSettingsAdmin,
+  writeCreditPolicy,
+} from '../billing/system-settings.ts';
+import {
+  listVendorPricing,
+  refreshAllVendorPricing,
+  refreshVendorPricing,
+  vendorPricingHistory,
+} from '../billing/vendor-pricing.ts';
+import { findCatalogModel, toPricingEntry } from '../billing/model-lookup.ts';
+import { quoteChargeCredits } from '../billing/credit-quote.ts';
 
 export const adminRoutes = new Hono();
 
@@ -91,7 +105,8 @@ adminRoutes.post('/api/admin/members/:id/credits', requireAdmin, async (c) => {
 adminRoutes.get('/api/admin/models', requireAdmin, async (c) => {
   const res = await query(
     `SELECT id, verb, provider, model_id AS "modelId", name, enabled, billing,
-            credit_rate::float8 AS "creditRate", clones, dialogue, sort_order AS "sortOrder"
+            credit_rate::float8 AS "creditRate", clones, dialogue, sort_order AS "sortOrder",
+            vendor_pricing AS "vendorPricing"
      FROM model_catalog ORDER BY verb, sort_order, name`,
   );
   return c.json({ models: res.rows });
@@ -104,13 +119,15 @@ adminRoutes.put('/api/admin/models/:id', requireAdmin, async (c) => {
       creditRate?: number;
       name?: string;
       sortOrder?: number;
+      billing?: string;
     }>();
     await query(
       `UPDATE model_catalog SET
          enabled = COALESCE($2, enabled),
          credit_rate = COALESCE($3, credit_rate),
          name = COALESCE($4, name),
-         sort_order = COALESCE($5, sort_order)
+         sort_order = COALESCE($5, sort_order),
+         billing = COALESCE($6, billing)
        WHERE id = $1`,
       [
         c.req.param('id'),
@@ -118,6 +135,7 @@ adminRoutes.put('/api/admin/models/:id', requireAdmin, async (c) => {
         body.creditRate ?? null,
         body.name ?? null,
         body.sortOrder ?? null,
+        body.billing ?? null,
       ],
     );
     return c.json({ ok: true });
@@ -180,6 +198,142 @@ adminRoutes.put('/api/admin/keys/:provider', requireAdmin, async (c) => {
       [id('pkey'), c.req.param('provider'), body.apiKey, now()],
     );
     return c.json({ ok: true });
+  } catch (e) {
+    return jsonError(c, e);
+  }
+});
+
+adminRoutes.delete('/api/admin/keys/:provider', requireAdmin, async (c) => {
+  await query(`DELETE FROM platform_keys WHERE provider = $1`, [c.req.param('provider')]);
+  return c.json({ ok: true });
+});
+
+adminRoutes.get('/api/admin/providers', requireAdmin, async (c) => {
+  const keys = await query<{ provider: string; hint: string; updatedAt: number }>(
+    `SELECT provider, left(api_key, 6) || '…' AS hint, updated_at AS "updatedAt"
+     FROM platform_keys`,
+  );
+  const keyMap = new Map(keys.rows.map((k) => [k.provider, k]));
+  const adapters = new Set(listedAdapters().map((a) => a.id));
+  // Cloud Admin only lists upstream/key providers — local/keyless desktop services stay out.
+  // Group members (e.g. volcengine + doubao) each keep their own key status.
+  const providers = CLOUD_PROVIDERS.map((p) => {
+    const key = keyMap.get(p.id);
+    return {
+      ...p,
+      connected: Boolean(key),
+      keyHint: key?.hint ?? null,
+      keyUpdatedAt: key?.updatedAt ?? null,
+      hasAdapter: adapters.has(p.id),
+    };
+  });
+  return c.json({ providers, verbs: SERVICE_VERBS });
+});
+
+adminRoutes.get('/api/admin/defaults', requireAdmin, async (c) => {
+  const res = await query(
+    `SELECT verb, provider, model_id AS "modelId", updated_at AS "updatedAt"
+     FROM platform_defaults ORDER BY verb`,
+  );
+  return c.json({ defaults: res.rows });
+});
+
+adminRoutes.put('/api/admin/defaults', requireAdmin, async (c) => {
+  try {
+    const body = await c.req.json<{
+      verb?: string;
+      provider?: string;
+      modelId?: string;
+    }>();
+    if (!body.verb || !body.provider || !body.modelId) {
+      throw new HttpError(400, 'verb, provider, modelId required');
+    }
+    const exists = await query(
+      `SELECT 1 FROM model_catalog WHERE verb = $1 AND provider = $2 AND model_id = $3`,
+      [body.verb, body.provider, body.modelId],
+    );
+    if (!exists.rowCount) throw new HttpError(404, 'model not in catalog');
+    await query(
+      `INSERT INTO platform_defaults (verb, provider, model_id, updated_at)
+       VALUES ($1,$2,$3,$4)
+       ON CONFLICT (verb) DO UPDATE SET
+         provider = EXCLUDED.provider,
+         model_id = EXCLUDED.model_id,
+         updated_at = EXCLUDED.updated_at`,
+      [body.verb, body.provider, body.modelId, now()],
+    );
+    return c.json({ ok: true });
+  } catch (e) {
+    return jsonError(c, e);
+  }
+});
+
+adminRoutes.get('/api/admin/system-settings', requireAdmin, async (c) => {
+  return c.json(await readSystemSettingsAdmin());
+});
+
+adminRoutes.put('/api/admin/system-settings', requireAdmin, async (c) => {
+  try {
+    const body = await c.req.json<{ creditCny?: number; markup?: number }>();
+    const view = await writeCreditPolicy({
+      creditCny: body.creditCny,
+      markup: body.markup,
+    });
+    return c.json(view);
+  } catch (e) {
+    return jsonError(c, e);
+  }
+});
+
+adminRoutes.get('/api/admin/vendor-pricing', requireAdmin, async (c) => {
+  return c.json({ entries: await listVendorPricing() });
+});
+
+adminRoutes.post('/api/admin/vendor-pricing/refresh', requireAdmin, async (c) => {
+  try {
+    const body = await c.req.json<{ modelId?: string }>();
+    if (!body.modelId) throw new HttpError(400, 'modelId required');
+    const result = await refreshVendorPricing(body.modelId);
+    return c.json(result);
+  } catch (e) {
+    return jsonError(c, e);
+  }
+});
+
+adminRoutes.post('/api/admin/vendor-pricing/refresh-all', requireAdmin, async (c) => {
+  return c.json(await refreshAllVendorPricing());
+});
+
+adminRoutes.get('/api/admin/vendor-pricing/history', requireAdmin, async (c) => {
+  const modelId = c.req.query('modelId');
+  if (!modelId) return c.json({ history: [] });
+  return c.json({ history: await vendorPricingHistory(modelId) });
+});
+
+adminRoutes.post('/api/admin/estimate-credits', requireAdmin, async (c) => {
+  try {
+    const body = await c.req.json<{
+      verb?: string;
+      model?: string;
+      chars?: number;
+      seconds?: number;
+      inputTokens?: number;
+      outputTokens?: number;
+    }>();
+    if (!body.verb) throw new HttpError(400, 'verb required');
+    const row = await findCatalogModel(body.verb, body.model);
+    if (!row) throw new HttpError(404, 'model not found');
+    const quoted = await quoteChargeCredits(toPricingEntry(row), {
+      chars: body.chars,
+      seconds: body.seconds,
+      inputTokens: body.inputTokens,
+      outputTokens: body.outputTokens,
+    });
+    return c.json({
+      credits: quoted.credits,
+      vendorCostCny: quoted.vendorCostCny,
+      model: `${row.provider}/${row.modelId}`,
+    });
   } catch (e) {
     return jsonError(c, e);
   }

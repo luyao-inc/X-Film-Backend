@@ -9,6 +9,7 @@
     "db:migrate": "tsx src/db/migrate.ts",
     "db:seed-community": "tsx src/db/seed-community.ts",
     "db:import-tutorial-docs": "tsx src/db/seed-community.ts --docs-only",
+    "sync:providers": "node scripts/sync-provider-catalog.mjs",
     "typecheck": "tsc --noEmit"
   },
   "engines": {

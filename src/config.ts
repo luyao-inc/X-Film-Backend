@@ -58,14 +58,24 @@ export const config = {
     fromEmail: process.env.SMTP_FROM_EMAIL?.trim() || process.env.SMTP_USER?.trim() || '',
     fromName: process.env.SMTP_FROM_NAME?.trim() || 'xfilm',
   },
-  /** Echo OTP in API response only when forced, or when SMTP is not configured. */
-  otpEcho: process.env.OTP_ECHO === '1' || !Boolean(process.env.SMTP_USER?.trim() && process.env.SMTP_PASSWORD?.trim()),
+  /**
+   * Resend HTTP API (https://resend.com) — preferred on Render free tier, which blocks SMTP ports.
+   * When set, OTP mail goes over HTTPS instead of SMTP.
+   */
+  resendApiKey: process.env.RESEND_API_KEY?.trim() || '',
+  /** Echo OTP in API response only when forced, or when no mail transport is configured. */
+  otpEcho: process.env.OTP_ECHO === '1'
+    || !(
+      Boolean(process.env.RESEND_API_KEY?.trim())
+      || Boolean(process.env.SMTP_USER?.trim() && process.env.SMTP_PASSWORD?.trim())
+    ),
   otpTtlSeconds: num('OTP_TTL_SECONDS', 600),
   otpResendSeconds: num('OTP_RESEND_SECONDS', 60),
   /**
-   * Desktop Pi agent calls `{PUBLIC_URL}/v1/agent/chat/completions` (OpenAI-compatible).
-   * Without these, the catalog stays empty so Studio does not offer a dead cloud model
-   * (local / own-key models still work). Set both to enable the cloud agent slot.
+   * Optional single-upstream fallback for the desktop Pi cloud agent.
+   * Preferred: Admin LLM catalog + platform keys (see agent-llm.ts).
+   * When both AGENT_LLM_BASE_URL and AGENT_LLM_API_KEY are set, `/v1/agent/models`
+   * also offers `offerId` and chat/completions can proxy that upstream.
    */
   agentLlm: {
     baseUrl: (process.env.AGENT_LLM_BASE_URL || '').replace(/\/$/, ''),

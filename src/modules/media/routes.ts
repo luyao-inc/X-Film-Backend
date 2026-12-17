@@ -4,71 +4,138 @@ import { id, now } from '../../lib/crypto.ts';
 import { HttpError, jsonError } from '../../lib/errors.ts';
 import { createUpload } from '../../lib/s3.ts';
 import { chargeCredits, refundCredits } from '../billing/wallet.ts';
+import { quoteMediaCredits, toPricingEntry } from '../billing/model-lookup.ts';
+import { quoteChargeCredits } from '../billing/credit-quote.ts';
+import type { ModelVendorPricing } from '../billing/vendor-model-pricing.ts';
 import { requireApiKey } from '../auth/middleware.ts';
-import { runElevenLabsTts } from '../providers/elevenlabs.ts';
+import { CLOUD_PROVIDERS } from '../providers/catalog.ts';
+import { runProviderMedia } from '../providers/router.ts';
 
 export const mediaRoutes = new Hono();
 
 mediaRoutes.get('/v1/media/models', async (c) => {
-  const res = await query<{
-    verb: string;
-    provider: string;
-    model_id: string;
-    name: string;
-    clones: string | null;
-    dialogue: boolean;
-    billing: string;
-    credit_rate: string;
-    spec: unknown;
-  }>(
-    `SELECT verb, provider, model_id, name, clones, dialogue, billing,
-            credit_rate::text AS credit_rate, spec
-     FROM model_catalog WHERE enabled = TRUE ORDER BY sort_order, name`,
+  const [modelsRes, defaultsRes, keysRes] = await Promise.all([
+    query<{
+      verb: string;
+      provider: string;
+      model_id: string;
+      name: string;
+      clones: string | null;
+      dialogue: boolean;
+      billing: string;
+      credit_rate: string;
+      spec: unknown;
+      vendor_pricing: ModelVendorPricing | null;
+    }>(
+      `SELECT verb, provider, model_id, name, clones, dialogue, billing,
+              credit_rate::text AS credit_rate, spec, vendor_pricing
+       FROM model_catalog WHERE enabled = TRUE ORDER BY sort_order, name`,
+    ),
+    query<{ verb: string; provider: string; model_id: string }>(
+      `SELECT verb, provider, model_id FROM platform_defaults`,
+    ),
+    query<{ provider: string }>(`SELECT provider FROM platform_keys`),
+  ]);
+
+  // Desktop xfilm cloud list: only models the platform can actually run (vendor key on file, or keyless).
+  const keyed = new Set(keysRes.rows.map((r) => r.provider));
+  const keyless = new Set(CLOUD_PROVIDERS.filter((p) => p.keyless).map((p) => p.id));
+  const runnable = (provider: string) => keyed.has(provider) || keyless.has(provider);
+
+  const recommended = new Map(
+    defaultsRes.rows.map((d) => [d.verb, `${d.provider}/${d.model_id}`]),
   );
+
   const models: Record<string, Array<Record<string, unknown>>> = {};
-  for (const row of res.rows) {
+  for (const row of modelsRes.rows) {
+    if (!runnable(row.provider)) continue;
+    const modelKey = `${row.provider}/${row.model_id}`;
+    const catalogRate = Number(row.credit_rate);
+    const quoted = await quoteChargeCredits(
+      toPricingEntry({
+        id: '',
+        verb: row.verb,
+        provider: row.provider,
+        modelId: row.model_id,
+        name: row.name,
+        billing: row.billing,
+        creditRate: catalogRate,
+        vendorPricing: row.vendor_pricing,
+        enabled: true,
+      }),
+    );
     const entry: Record<string, unknown> = {
-      id: `${row.provider}/${row.model_id}`,
+      id: modelKey,
       name: row.name,
       provider: row.provider,
       billing: row.billing,
-      creditRate: Number(row.credit_rate),
+      // Prefer markup-based estimate so Front display matches charge path.
+      creditRate: quoted.credits > 0 ? quoted.credits : catalogRate,
+      catalogCreditRate: catalogRate,
     };
+    if (quoted.vendorCostCny != null) entry.vendorCostCny = quoted.vendorCostCny;
     if (row.clones) entry.clones = row.clones;
     if (row.dialogue) entry.dialogue = true;
     if (row.spec) entry.spec = row.spec;
+    if (recommended.get(row.verb) === modelKey) entry.recommended = true;
     (models[row.verb] ||= []).push(entry);
   }
-  return c.json({ models });
+  const offered = new Set(
+    Object.values(models)
+      .flat()
+      .map((m) => String(m.id)),
+  );
+  return c.json({
+    models,
+    defaults: Object.fromEntries(
+      defaultsRes.rows
+        .map((d) => [d.verb, `${d.provider}/${d.model_id}`] as const)
+        .filter(([, key]) => offered.has(key)),
+    ),
+  });
 });
-
-async function quoteCredits(verb: string, model?: string) {
-  let row;
-  if (model && model.includes('/')) {
-    const [provider, modelId] = [model.slice(0, model.indexOf('/')), model.slice(model.indexOf('/') + 1)];
-    row = await query<{ credit_rate: string }>(
-      `SELECT credit_rate::text AS credit_rate FROM model_catalog
-       WHERE enabled = TRUE AND verb = $1 AND provider = $2 AND model_id = $3 LIMIT 1`,
-      [verb, provider, modelId],
-    );
-  }
-  if (!row?.rowCount) {
-    row = await query<{ credit_rate: string }>(
-      `SELECT credit_rate::text AS credit_rate FROM model_catalog
-       WHERE enabled = TRUE AND verb = $1 ORDER BY sort_order LIMIT 1`,
-      [verb],
-    );
-  }
-  const credits = Number(row.rows[0]?.credit_rate || 1);
-  return { credits, settles: true };
-}
 
 mediaRoutes.post('/v1/media/quote', requireApiKey, async (c) => {
   try {
-    const body = await c.req.json<{ verb?: string; model?: string }>();
+    const body = await c.req.json<{
+      verb?: string;
+      model?: string;
+      chars?: number;
+      seconds?: number;
+      inputTokens?: number;
+      outputTokens?: number;
+    }>();
     if (!body.verb) throw new HttpError(400, 'verb required');
-    const quote = await quoteCredits(body.verb, body.model);
+    const quote = await quoteMediaCredits(body.verb, body.model, {
+      chars: body.chars,
+      seconds: body.seconds,
+      inputTokens: body.inputTokens,
+      outputTokens: body.outputTokens,
+    });
     return c.json({ quote });
+  } catch (e) {
+    return jsonError(c, e);
+  }
+});
+
+mediaRoutes.post('/v1/media/estimate-credits', requireApiKey, async (c) => {
+  try {
+    const body = await c.req.json<{
+      verb?: string;
+      model?: string;
+      chars?: number;
+      seconds?: number;
+      inputTokens?: number;
+      outputTokens?: number;
+    }>();
+    if (!body.verb) throw new HttpError(400, 'verb required');
+    const quote = await quoteMediaCredits(body.verb, body.model, {
+      chars: body.chars,
+      seconds: body.seconds,
+      inputTokens: body.inputTokens,
+      outputTokens: body.outputTokens,
+    });
+    return c.json(quote);
   } catch (e) {
     return jsonError(c, e);
   }
@@ -106,7 +173,7 @@ async function executeRun(runKey: string) {
     member_id: string;
     verb: string;
     model: string | null;
-    request: { args?: { text?: string; prompt?: string }; verb?: string };
+    request: { args?: Record<string, unknown>; verb?: string; inputs?: unknown[] };
     credits: string;
     charged: boolean;
   }>(
@@ -119,23 +186,37 @@ async function executeRun(runKey: string) {
 
   await query(`UPDATE media_runs SET status = 'running', updated_at = $2 WHERE key = $1`, [runKey, now()]);
   const credits = Number(run.credits);
+
+  let vendorCostCny: number | null = null;
   try {
+    const quote = await quoteMediaCredits(run.verb, run.model, {
+      chars: typeof run.request?.args?.text === 'string' ? run.request.args.text.length : undefined,
+      seconds: typeof run.request?.args?.seconds === 'number' ? run.request.args.seconds : undefined,
+    });
+    vendorCostCny = quote.vendorCostCny;
+
     if (!run.charged && credits > 0) {
       await chargeCredits(run.member_id, credits, `media:${run.verb}`, {
         refType: 'media_run',
         refId: runKey,
         actorType: 'system',
+        vendorCostCny,
       });
       await query(`UPDATE media_runs SET charged = TRUE WHERE key = $1`, [runKey]);
     }
 
-    const text = run.request?.args?.text || run.request?.args?.prompt || 'xfilm';
-    let result;
-    if (run.verb === 'tts' || run.verb === 'music' || run.verb === 'sfx' || run.verb === 'sts' || run.verb === 'asr') {
-      result = await runElevenLabsTts(String(text));
-    } else {
-      result = await runElevenLabsTts(`xfilm ${run.verb}`);
-    }
+    const def = await query<{ provider: string; model_id: string }>(
+      `SELECT provider, model_id FROM platform_defaults WHERE verb = $1`,
+      [run.verb],
+    );
+    const result = await runProviderMedia({
+      verb: run.verb,
+      model: run.model,
+      args: (run.request?.args || {}) as Record<string, unknown>,
+      inputs: run.request?.inputs,
+      fallbackProvider: def.rows[0]?.provider,
+      fallbackModelId: def.rows[0]?.model_id,
+    });
 
     await query(
       `UPDATE media_runs SET status = 'done', result = $2::jsonb, updated_at = $3 WHERE key = $1`,
@@ -148,6 +229,7 @@ async function executeRun(runKey: string) {
         refType: 'media_run',
         refId: runKey,
         actorType: 'system',
+        vendorCostCny,
       }).catch(() => {});
     }
     await query(
@@ -182,11 +264,22 @@ mediaRoutes.post('/v1/media/run', requireApiKey, async (c) => {
       }
     }
 
-    const quote = await quoteCredits(body.verb, body.model);
+    const quote = await quoteMediaCredits(body.verb, body.model, {
+      chars: typeof body.args?.text === 'string' ? body.args.text.length : undefined,
+      seconds: typeof body.args?.seconds === 'number' ? Number(body.args.seconds) : undefined,
+    });
     await query(
       `INSERT INTO media_runs (key, member_id, verb, model, status, request, credits, charged, created_at, updated_at)
        VALUES ($1,$2,$3,$4,'queued',$5::jsonb,$6,FALSE,$7,$7)`,
-      [runKey, member.memberId, body.verb, body.model ?? null, JSON.stringify(body), quote.credits, now()],
+      [
+        runKey,
+        member.memberId,
+        body.verb,
+        body.model ?? quote.model ?? null,
+        JSON.stringify(body),
+        quote.credits,
+        now(),
+      ],
     );
 
     if (preferAsync) {
@@ -218,13 +311,14 @@ mediaRoutes.get('/v1/media/run', requireApiKey, async (c) => {
     const key = c.req.query('key');
     if (!key) throw new HttpError(400, 'key required');
     const member = c.get('member')!;
-    const res = await query<{ status: string; result: unknown; error: string | null; member_id: string }>(
-      `SELECT status, result, error, member_id FROM media_runs WHERE key = $1`,
-      [key],
-    );
+    const res = await query<{
+      status: string;
+      result: unknown;
+      error: string | null;
+      member_id: string;
+    }>(`SELECT status, result, error, member_id FROM media_runs WHERE key = $1`, [key]);
     const row = res.rows[0];
-    if (!row) throw new HttpError(404, 'Run not found');
-    if (row.member_id !== member.memberId) throw new HttpError(404, 'Run not found');
+    if (!row || row.member_id !== member.memberId) throw new HttpError(404, 'Run not found');
     if (row.status === 'queued' || row.status === 'running') return c.json({ key, status: row.status }, 202);
     if (row.status === 'failed') throw new HttpError(500, row.error || 'run failed');
     return c.json(row.result || {});
