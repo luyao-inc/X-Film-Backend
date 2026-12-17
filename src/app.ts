@@ -18,7 +18,7 @@ export function createApp() {
     cors({
       origin: (origin) => origin || config.frontUrl,
       credentials: true,
-      allowHeaders: ['Content-Type', 'Authorization', 'Idempotency-Key', 'Prefer', 'x-openfilm-client'],
+      allowHeaders: ['Content-Type', 'Authorization', 'Idempotency-Key', 'Prefer', 'x-xfilm-client'],
       allowMethods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
     }),
   );
@@ -28,7 +28,7 @@ export function createApp() {
   app.get('/', (c) => c.json({ ok: true, service: 'xfilm-backend', health: '/health' }));
   app.get('/health', (c) => c.json({ ok: true, service: 'xfilm-backend' }));
 
-  // Desktop opens {OPENFILM_API_URL}/account/connect — send browsers to xfilm-Front.
+  // Desktop opens {XFILM_API_URL}/account/connect — send browsers to xfilm-Front.
   app.get('/account', (c) => c.redirect(`${config.frontUrl}/account`, 302));
   app.get('/account/*', (c) => {
     const path = c.req.path; // /account/connect

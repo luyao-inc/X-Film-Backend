@@ -289,7 +289,7 @@ CREATE INDEX IF NOT EXISTS idx_community_entries_kind ON community_entries(kind,
 CREATE TABLE IF NOT EXISTS community_catalog (
   id TEXT PRIMARY KEY,
   payload JSONB NOT NULL,
-  source TEXT NOT NULL DEFAULT 'openfilm.dev',
+  source TEXT NOT NULL DEFAULT 'xfilm.dev',
   updated_at BIGINT NOT NULL
 );
 

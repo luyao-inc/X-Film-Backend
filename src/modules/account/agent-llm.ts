@@ -72,7 +72,7 @@ function envFallbackOffer(): AgentCatalogEntry | null {
 }
 
 /**
- * Catalog entry desktop `openfilm-agent` turns into Pi openai-completions models.
+ * Catalog entry desktop `xfilm-agent` turns into Pi openai-completions models.
  * Prefer Admin `model_catalog` LLM rows the platform can actually call (platform key + known chat base).
  * Optional `AGENT_LLM_*` remains a single env-backed fallback offer.
  */

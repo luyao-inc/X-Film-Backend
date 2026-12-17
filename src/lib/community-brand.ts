@@ -1,6 +1,6 @@
 /**
  * Brand rewrites for community tutorial copy imported into Postgres.
- * OpenFilm → xfilm; drop GitHub and openfilm.dev jump links (they leave xfilm for the old site).
+ * OpenFilm / FilmGo → xfilm; drop GitHub and openfilm.dev jump links (they leave xfilm for the old site).
  */
 
 const GITHUB_HREF = /^https?:\/\/(?:www\.)?github\.com\b/i;
@@ -8,13 +8,14 @@ const OPENFILM_SITE_HREF = /^https?:\/\/(?:www\.)?openfilm\.dev\b/i;
 const DROP_SITE_HREF = (href: string) => GITHUB_HREF.test(href) || OPENFILM_SITE_HREF.test(href);
 
 /**
- * Display copy: OpenFilm / openfilm / openflim → xfilm.
+ * Display copy: OpenFilm / openfilm / openflim / FilmGo / filmgo → xfilm.
  * Leaves `openfilm.dev` alone so link-stripping can still match the old host.
  */
 export function rewriteBrandText(input: string): string {
   return String(input || '')
     .replace(/openflim/gi, 'xfilm')
-    .replace(/openfilm(?!\.dev)/gi, 'xfilm');
+    .replace(/openfilm(?!\.dev)/gi, 'xfilm')
+    .replace(/filmgo/gi, 'xfilm');
 }
 
 /** Remove markdown links that point at GitHub or openfilm.dev; tidy leftover separators and empty parentheses. */

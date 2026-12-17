@@ -25,7 +25,7 @@ New members receive **100** credits on register.
 Point xfilm desktop at this cloud (see also [`xfilm/docs/cloud-local.md`](../xfilm/docs/cloud-local.md)):
 
 ```powershell
-$env:OPENFILM_API_URL = "http://127.0.0.1:5300"
+$env:XFILM_API_URL = "http://127.0.0.1:5300"
 ```
 
 ### Local without Docker

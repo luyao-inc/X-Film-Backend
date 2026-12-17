@@ -704,7 +704,7 @@ const PROVIDER_CATALOG_FROM_PLUGINS: ProviderCatalogEntry[] = [
     "id": "openrouter",
     "name": "OpenRouter",
     "site": "openrouter.ai",
-    "description": "一个 key 用上多家的模型：来自 Google、OpenAI、字节跳动、快手等的图片和视频，由 OpenRouter 计费。用自己的 key 时，Seedance 用不了音色录音和参考视频：OpenRouter 只从网址取这些文件，而 OpenFilm 没有地方替你存放。需要的话请用 fal 或 OpenFilm 的服务。",
+    "description": "一个 key 用上多家的模型：来自 Google、OpenAI、字节跳动、快手等的图片和视频，由 OpenRouter 计费。用自己的 key 时，Seedance 用不了音色录音和参考视频：OpenRouter 只从网址取这些文件，而 xfilm 没有地方替你存放。需要的话请用 fal 或 xfilm 的服务。",
     "verbs": [
       "image",
       "video"

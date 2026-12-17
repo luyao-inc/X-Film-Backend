@@ -23,7 +23,7 @@ function loadProviders() {
     const pj = join(pluginsRoot, id, 'plugin.json');
     if (!existsSync(pj)) continue;
     const j = JSON.parse(readFileSync(pj, 'utf8'));
-    const ext = j.extensions?.['dev.openfilm'];
+    const ext = j.extensions?.['dev.xfilm'];
     const svc = ext?.service;
     if (!svc) continue;
     const models = {};

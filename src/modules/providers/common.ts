@@ -14,7 +14,7 @@ export async function storeAudioMp3(
   return {
     files: [{ path, url: stored.url, contentType: 'audio/mpeg' }],
     index: [{ src: path, kind: 'audio' }],
-    // Desktop Flow reads receipt.src (openfilm makeMedia / receiptOf).
+    // Desktop Flow reads receipt.src (xfilm makeMedia / receiptOf).
     receipt: { ...receipt, src: path },
   };
 }
@@ -36,7 +36,7 @@ export async function storeBinary(
   return {
     files: [{ path, url: stored.url, contentType }],
     index: [{ src: path, kind }],
-    // Desktop Flow reads receipt.src (openfilm makeMedia / receiptOf).
+    // Desktop Flow reads receipt.src (xfilm makeMedia / receiptOf).
     receipt: { ...receipt, src: path },
   };
 }

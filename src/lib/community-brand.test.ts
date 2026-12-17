@@ -2,10 +2,12 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { rewriteBrandText, rewriteTutorialDoc, rewriteTutorialMarkdown } from './community-brand.ts';
 
-test('rewriteBrandText maps OpenFilm / openfilm / openflim to xfilm without touching openfilm.dev', () => {
+test('rewriteBrandText maps OpenFilm / openfilm / openflim / FilmGo to xfilm without touching openfilm.dev', () => {
   assert.equal(rewriteBrandText('OpenFilm intro'), 'xfilm intro');
   assert.equal(rewriteBrandText('openflim AI动画《浆果》'), 'xfilm AI动画《浆果》');
   assert.equal(rewriteBrandText('try openfilm today'), 'try xfilm today');
+  assert.equal(rewriteBrandText('FilmGo studio'), 'xfilm studio');
+  assert.equal(rewriteBrandText('try filmgo today'), 'try xfilm today');
   assert.equal(rewriteBrandText('https://openfilm.dev/films/a'), 'https://openfilm.dev/films/a');
 });
 

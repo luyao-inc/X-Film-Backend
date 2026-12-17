@@ -8,7 +8,7 @@ import { HttpError } from '../../lib/errors.ts';
  */
 export const libraryRoutes = new Hono();
 
-const UPSTREAM = (process.env.OPENFILM_LIBRARY_MIRROR || 'https://openfilm.dev/library').replace(/\/+$/, '');
+const UPSTREAM = (process.env.XFILM_LIBRARY_MIRROR || 'https://xfilm.dev/library').replace(/\/+$/, '');
 
 libraryRoutes.get('/library/community/v2/catalog.json', async (c) => {
   const res = await query<{ payload: unknown }>(

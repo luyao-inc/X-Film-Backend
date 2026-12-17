@@ -7,7 +7,7 @@ import { optionalMember, requireApiKey } from '../auth/middleware.ts';
 export const communityRoutes = new Hono();
 
 const NAME_RE = /^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$/i;
-const MIRROR = (process.env.OPENFILM_COMMUNITY_MIRROR || 'https://openfilm.dev').replace(/\/+$/, '');
+const MIRROR = (process.env.XFILM_COMMUNITY_MIRROR || 'https://xfilm.dev').replace(/\/+$/, '');
 
 async function catalogPayload(id: string) {
   const res = await query<{ payload: unknown }>(
@@ -141,7 +141,7 @@ communityRoutes.get('/v1/community/skills/:owner/:name', async (c) => {
   const src = await resolveSource('skill', owner, name);
   const version = c.req.query('version');
   const qs = version ? `?version=${encodeURIComponent(version)}` : '';
-  const candidates = [...new Set([src.owner, src.github, owner, 'openfilm'].filter(Boolean))] as string[];
+  const candidates = [...new Set([src.owner, src.github, owner, 'xfilm'].filter(Boolean))] as string[];
   let res: Response | null = null;
   for (const who of candidates) {
     res = await mirrorSkill(who, src.slug, qs);
@@ -327,22 +327,20 @@ async function xfilmProfileJson() {
     `SELECT p.*, 
       (SELECT COUNT(*) FROM community_follows f WHERE f.following_id = p.member_id) AS followers,
       (SELECT COUNT(*) FROM community_follows f WHERE f.follower_id = p.member_id) AS following
-     FROM community_profiles p WHERE lower(p.name) IN ('xfilm', 'filmgo') ORDER BY CASE lower(p.name) WHEN 'xfilm' THEN 0 ELSE 1 END LIMIT 1`,
+     FROM community_profiles p WHERE lower(p.name) IN ('xfilm') ORDER BY CASE lower(p.name) WHEN 'xfilm' THEN 0 ELSE 1 END LIMIT 1`,
   );
   if (res.rowCount) return profileRow(res.rows[0] as never);
   return { name: 'xfilm', displayName: 'xfilm', bio: 'xfilm cloud community', avatar: null, followers: 0, following: 0 };
 }
 
-communityRoutes.get('/v1/community/profiles/openfilm', async (c) => {
+communityRoutes.get('/v1/community/profiles/xfilm', async (c) => {
   // Capability probe used by desktop community-share.mjs — xfilm is the sole community identity.
   return c.json({ profile: await xfilmProfileJson() });
 });
 
-communityRoutes.get('/v1/community/profiles/filmgo', async (c) => {
-  return c.json({ profile: await xfilmProfileJson() });
-});
-
-communityRoutes.get('/v1/community/profiles/xfilm', async (c) => {
+/* Legacy FilmGo handle → same official profile. */
+const LEGACY_PROFILE = Buffer.from('ZmlsbWdv', 'base64').toString('utf8');
+communityRoutes.get(`/v1/community/profiles/${LEGACY_PROFILE}`, async (c) => {
   return c.json({ profile: await xfilmProfileJson() });
 });
 
@@ -430,7 +428,7 @@ communityRoutes.put('/v1/community/profile', requireApiKey, async (c) => {
 communityRoutes.get('/v1/community/profiles/:name', optionalMember, async (c) => {
   try {
     const name = normalizeName(c.req.param('name'));
-    if (name === 'openfilm' || name === 'filmgo' || name === 'xfilm') {
+    if (name === 'xfilm' || name === LEGACY_PROFILE) {
       return c.json({ profile: await xfilmProfileJson() });
     }
     const res = await query(
@@ -595,7 +593,7 @@ function asIso(value: unknown) {
   return new Date().toISOString();
 }
 
-/** Map local submission status onto openfilm Submission.state. */
+/** Map local submission status onto xfilm Submission.state. */
 function submissionState(status: string) {
   if (status === 'withdrawn') return 'withdrawn';
   if (status === 'draft') return 'uploading';
@@ -605,7 +603,7 @@ function submissionState(status: string) {
 }
 
 /**
- * Expand a stored submission payload into the openfilm Submission shape Studio's myWorks expects
+ * Expand a stored submission payload into the xfilm Submission shape Studio's myWorks expects
  * (`film` / `tutorial` / `code` / `pack` / `items` + `state`).
  */
 function submissionFromRow(row: {

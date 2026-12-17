@@ -274,7 +274,7 @@ accountRoutes.get('/api/account/usage', requireMember, async (c) => {
   }
 });
 
-/* Desktop openfilm-agent reads `body.data` (OpenAI-style), not `body.models`. */
+/* Desktop xfilm-agent reads `body.data` (OpenAI-style), not `body.models`. */
 accountRoutes.get('/v1/agent/models', requireApiKey, async (c) => c.json(await agentModelCatalog()));
 
 /* Pi / quickAsk: `{baseUrl}/chat/completions` — must exist or Studio shows raw "404 404 Not Found". */

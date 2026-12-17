@@ -46,7 +46,7 @@ function sixDigitCode() {
   return String(randomInt(100000, 1000000));
 }
 
-/** OpenFilm-style: email → 6-digit code (login or auto-register). */
+/** xfilm-style: email → 6-digit code (login or auto-register). */
 authRoutes.post('/api/account/email/start', async (c) => {
   try {
     const body = await c.req.json<{ email?: string }>().catch(() => {

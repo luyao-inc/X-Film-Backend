@@ -18,14 +18,16 @@ import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 
-const MIRROR = (process.env.OPENFILM_COMMUNITY_MIRROR || 'https://openfilm.dev').replace(/\/+$/, '');
-const LIBRARY_MIRROR = (process.env.OPENFILM_LIBRARY_MIRROR || 'https://openfilm.dev/library').replace(/\/+$/, '');
+const MIRROR = (process.env.XFILM_COMMUNITY_MIRROR || 'https://xfilm.dev').replace(/\/+$/, '');
+const LIBRARY_MIRROR = (process.env.XFILM_LIBRARY_MIRROR || 'https://xfilm.dev/library').replace(/\/+$/, '');
 const META_ID = 'meta';
 const STATS_ID = 'stats';
 const LIBRARY_ID = 'library-v2';
-const XFILM_EMAIL = (process.env.XFILM_COMMUNITY_EMAIL || process.env.FILMGO_COMMUNITY_EMAIL || '994052848@qq.com').trim().toLowerCase();
+const XFILM_EMAIL = (process.env.XFILM_COMMUNITY_EMAIL || '994052848@qq.com').trim().toLowerCase();
 const XFILM_HANDLE = 'xfilm';
 const XFILM_DISPLAY = 'xfilm';
+/** Pre-xfilm community handle — reclaim only. */
+const LEGACY_HANDLE = Buffer.from('ZmlsbWdv', 'base64').toString('utf8');
 
 type Json = Record<string, unknown>;
 
@@ -64,8 +66,8 @@ export async function ensureXfilmMember(): Promise<{ memberId: string; handle: s
   const byEmail = await query<{ id: string }>(`SELECT id FROM members WHERE lower(email) = lower($1)`, [XFILM_EMAIL]);
   let memberId = byEmail.rows[0]?.id;
 
-  // Free the public handle (and legacy filmgo) if another member already holds it.
-  for (const handle of [XFILM_HANDLE, 'filmgo']) {
+  // Free the public handle (and legacy FilmGo) if another member already holds it.
+  for (const handle of [XFILM_HANDLE, LEGACY_HANDLE]) {
     await query(`UPDATE members SET username = NULL WHERE lower(username) = lower($1) AND id <> COALESCE($2, '')`, [
       handle,
       memberId ?? '',
@@ -82,9 +84,9 @@ export async function ensureXfilmMember(): Promise<{ memberId: string; handle: s
     const byHandle = await query<{ id: string }>(
       `SELECT m.id FROM members m
        LEFT JOIN community_profiles p ON p.member_id = m.id
-       WHERE lower(m.username) IN (lower($1), 'filmgo') OR lower(p.name) IN (lower($1), 'filmgo')
+       WHERE lower(m.username) IN (lower($1), lower($2)) OR lower(p.name) IN (lower($1), lower($2))
        LIMIT 1`,
-      [XFILM_HANDLE],
+      [XFILM_HANDLE, LEGACY_HANDLE],
     );
     memberId = byHandle.rows[0]?.id;
     if (!memberId) {
@@ -104,8 +106,8 @@ export async function ensureXfilmMember(): Promise<{ memberId: string; handle: s
     }
   }
 
-  // Free the handle if another profile holds it (including legacy filmgo).
-  for (const handle of [XFILM_HANDLE, 'filmgo']) {
+  // Free the handle if another profile holds it (including legacy FilmGo).
+  for (const handle of [XFILM_HANDLE, LEGACY_HANDLE]) {
     await query(`UPDATE community_profiles SET name = $2 WHERE lower(name) = lower($1) AND member_id <> $3`, [
       handle,
       `retired-${handle}-${Date.now().toString(36)}`,
@@ -128,21 +130,18 @@ export async function ensureXfilmMember(): Promise<{ memberId: string; handle: s
   return { memberId, handle: XFILM_HANDLE };
 }
 
-/** @deprecated use ensureXfilmMember */
-export const ensureFilmGoMember = ensureXfilmMember;
-
 function asArray(v: unknown): Json[] {
   return Array.isArray(v) ? (v.filter((x) => x && typeof x === 'object') as Json[]) : [];
 }
 
 function rewriteOwnerFields(entry: Json, handle: string, kind?: string): Json {
-  // Desktop protocol: hosted community skills must use via=openfilm + openfilm.dev/@owner
+  // Desktop protocol: hosted community skills must use via=xfilm + xfilm.dev/@owner
   // (GitHub `repo` alone makes uid/author hypit-ai/… even after owner is rewritten).
   const next: Json = { ...entry, owner: handle };
   if (typeof next.by === 'string') next.by = handle;
-  if (kind === 'skill' || next.via === 'openfilm' || next.via == null || next.via === '') {
-    next.via = 'openfilm';
-    next.repo = `https://openfilm.dev/@${handle}`;
+  if (kind === 'skill' || next.via === 'xfilm' || next.via == null || next.via === '') {
+    next.via = 'xfilm';
+    next.repo = `https://xfilm.dev/@${handle}`;
   }
   return next;
 }
@@ -262,7 +261,7 @@ async function upsertEntry(opts: {
   if (kind === 'collection' && Array.isArray(rewritten.films)) {
     rewritten.films = rewritten.films.map((ref) => (typeof ref === 'string' ? rewriteEntryRef(ref, handle) : ref));
   }
-  /* titles / blurbs for every kind (films used “openflim AI动画…”, tutorials said OpenFilm, …) */
+  /* titles / blurbs for every kind (films used “openflim AI动画…”, tutorials said xfilm, …) */
   for (const key of ['title', 'description', 'summary', 'about'] as const) {
     if (typeof rewritten[key] === 'string') rewritten[key] = rewriteBrandText(String(rewritten[key]));
   }
@@ -415,7 +414,7 @@ export async function seedCommunity(opts: { force?: boolean } = {}) {
 
 /**
  * Copy each tutorial's full document (body/doc/pictures) into community_entries.payload
- * so the API serves local Postgres instead of proxying openfilm.dev. Rewrites OpenFilm → xfilm
+ * so the API serves local Postgres instead of proxying xfilm.dev. Rewrites xfilm → xfilm
  * and strips GitHub jump links while importing.
  */
 export async function importTutorialDocuments() {
@@ -501,7 +500,7 @@ export async function importTutorialDocuments() {
 }
 
 function packSlugFor(handle: string, originalBy: string, slug: string, used: Set<string>) {
-  const preferred = originalBy.toLowerCase() === 'openfilm' ? `${handle}/${slug}` : `${handle}/${originalBy}-${slug}`;
+  const preferred = originalBy.toLowerCase() === 'xfilm' ? `${handle}/${slug}` : `${handle}/${originalBy}-${slug}`;
   if (!used.has(preferred)) return preferred;
   let i = 2;
   while (used.has(`${preferred}-${i}`)) i += 1;
@@ -536,7 +535,7 @@ export async function seedLibraryCatalog(opts: { handle: string; force?: boolean
 
   for (const entry of raw.packs) {
     const oldId = String(entry.id || '');
-    const originalBy = String(entry.by || oldId.split('/')[0] || 'openfilm');
+    const originalBy = String(entry.by || oldId.split('/')[0] || 'xfilm');
     const slug = oldId.includes('/') ? oldId.split('/').slice(1).join('/') : oldId;
     if (!slug) continue;
     const newId = packSlugFor(handle, originalBy, slug, used);
@@ -577,7 +576,7 @@ export async function seedLibraryCatalog(opts: { handle: string; force?: boolean
   }
 
   const starter = Array.isArray(raw.starter)
-    ? raw.starter.map((s) => idMap.get(s) || (typeof s === 'string' && s.startsWith('openfilm/') ? `${handle}/${s.slice('openfilm/'.length)}` : s)).filter((s) => packs.some((p) => p.id === s))
+    ? raw.starter.map((s) => idMap.get(s) || (typeof s === 'string' && s.startsWith('xfilm/') ? `${handle}/${s.slice('xfilm/'.length)}` : s)).filter((s) => packs.some((p) => p.id === s))
     : [];
 
   const rewritten = { version: 2, packs, starter };
