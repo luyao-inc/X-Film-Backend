@@ -31,6 +31,17 @@ function envFor(provider: string): string {
       return process.env.DASHSCOPE_API_KEY || '';
     case 'mimo':
       return process.env.MIMO_API_KEY || '';
+    case 'mureka':
+      return process.env.MUREKA_API_KEY || '';
+    case 'minimax':
+      return process.env.MINIMAX_API_KEY || '';
+    case 'tencent': {
+      const paired = process.env.TENCENT_TTS_SECRET || '';
+      if (paired) return paired;
+      const id = process.env.TENCENT_TTS_SECRET_ID || '';
+      const sk = process.env.TENCENT_TTS_SECRET_KEY || '';
+      return id && sk ? `${id}:${sk}` : '';
+    }
     case 'pexels':
       return process.env.PEXELS_API_KEY || '';
     case 'pixabay':
@@ -39,6 +50,12 @@ function envFor(provider: string): string {
       return process.env.BRAVE_API_KEY || '';
     case 'tavily':
       return process.env.TAVILY_API_KEY || '';
+    case 'unsplash':
+      return process.env.UNSPLASH_ACCESS_KEY || process.env.UNSPLASH_API_KEY || '';
+    case 'coverr':
+      return process.env.COVERR_API_KEY || '';
+    case 'freesound':
+      return process.env.FREESOUND_API_KEY || '';
     default: {
       const envName = `${provider.toUpperCase().replace(/[^A-Z0-9]/g, '_')}_API_KEY`;
       return process.env[envName] || '';

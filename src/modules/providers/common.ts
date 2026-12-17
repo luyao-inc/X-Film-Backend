@@ -61,3 +61,41 @@ export async function fetchOk(
 export function textOf(args: { text?: string; prompt?: string; query?: string }): string {
   return String(args.text || args.prompt || args.query || 'xfilm').slice(0, 8000);
 }
+
+export function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/** Finalize DashScope streaming WAV placeholders (RIFF size 0x7fffffbf). */
+export function finalizeQwenWav(bytes: Buffer): Buffer | null {
+  if (bytes.length < 44 || bytes.toString('ascii', 0, 4) !== 'RIFF' || bytes.toString('ascii', 8, 12) !== 'WAVE') {
+    return null;
+  }
+  const riffSize = bytes.readUInt32LE(4);
+  let blockAlign = 0;
+  for (let at = 12; at + 8 <= bytes.length; ) {
+    const id = bytes.toString('ascii', at, at + 4);
+    const size = bytes.readUInt32LE(at + 4);
+    const start = at + 8;
+    if (id === 'data') {
+      if (!blockAlign) return null;
+      if (riffSize === 0x7fffffbf && size === riffSize - at) {
+        const actual = bytes.length - start;
+        if (!actual || actual % blockAlign) return null;
+        const finalized = Buffer.from(bytes);
+        finalized.writeUInt32LE(bytes.length - 8, 4);
+        finalized.writeUInt32LE(actual, at + 4);
+        return finalized;
+      }
+      return size > 0 && size % blockAlign === 0 && start + size <= riffSize + 8 && riffSize + 8 <= bytes.length
+        ? bytes
+        : null;
+    }
+    if (start + size > bytes.length) return null;
+    if (id === 'fmt ' && size >= 16 && bytes.readUInt16LE(start) === 1) {
+      blockAlign = bytes.readUInt16LE(start + 12);
+    }
+    at = start + size + (size & 1);
+  }
+  return null;
+}

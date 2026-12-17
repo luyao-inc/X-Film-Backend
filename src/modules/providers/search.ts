@@ -129,3 +129,63 @@ export const tavilyAdapter: ProviderAdapter = {
     };
   },
 };
+
+export const unsplashAdapter: ProviderAdapter = {
+  id: 'unsplash',
+  verbs: ['image-search'],
+  async run(ctx) {
+    const q = encodeURIComponent(textOf(ctx.args));
+    const res = await fetchOk(
+      `https://api.unsplash.com/search/photos?query=${q}&per_page=12`,
+      { headers: { Authorization: `Client-ID ${ctx.apiKey}` } },
+      'Unsplash',
+    );
+    const json = (await res.json()) as { results?: unknown[] };
+    return {
+      hits: json.results || [],
+      receipt: { provider: 'unsplash', mode: 'live', verb: 'image-search', model: ctx.modelId },
+    };
+  },
+};
+
+export const coverrAdapter: ProviderAdapter = {
+  id: 'coverr',
+  verbs: ['video-search'],
+  async run(ctx) {
+    const q = encodeURIComponent(textOf(ctx.args));
+    const res = await fetchOk(
+      `https://api.coverr.co/videos?query=${q}&page_size=12`,
+      { headers: { Authorization: `Bearer ${ctx.apiKey}` } },
+      'Coverr',
+    );
+    const json = (await res.json()) as { hits?: unknown[]; videos?: unknown[] };
+    return {
+      hits: json.hits || json.videos || [],
+      receipt: { provider: 'coverr', mode: 'live', verb: 'video-search', model: ctx.modelId },
+    };
+  },
+};
+
+export const freesoundAdapter: ProviderAdapter = {
+  id: 'freesound',
+  verbs: ['sfx'],
+  async run(ctx) {
+    const q = encodeURIComponent(textOf(ctx.args));
+    const params = new URLSearchParams({
+      query: textOf(ctx.args),
+      page_size: '12',
+      fields: 'id,name,previews,duration,username',
+      token: ctx.apiKey,
+    });
+    const res = await fetchOk(
+      `https://freesound.org/apiv2/search/text/?${params}`,
+      {},
+      'FreeSound',
+    );
+    const json = (await res.json()) as { results?: unknown[] };
+    return {
+      hits: json.results || [],
+      receipt: { provider: 'freesound', mode: 'live', verb: 'sfx', model: ctx.modelId, query: q },
+    };
+  },
+};

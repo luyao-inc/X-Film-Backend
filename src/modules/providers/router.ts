@@ -16,7 +16,18 @@ import {
   mimoAdapter,
   openrouterAdapter,
 } from './audio-others.ts';
-import { braveAdapter, pexelsAdapter, pixabayAdapter, tavilyAdapter } from './search.ts';
+import { murekaAdapter } from './mureka.ts';
+import { minimaxAdapter } from './minimax.ts';
+import { tencentAdapter } from './tencent.ts';
+import {
+  braveAdapter,
+  coverrAdapter,
+  freesoundAdapter,
+  pexelsAdapter,
+  pixabayAdapter,
+  tavilyAdapter,
+  unsplashAdapter,
+} from './search.ts';
 import { allowStub, stubAudio, textOf } from './common.ts';
 
 const ADAPTERS: ProviderAdapter[] = [
@@ -34,10 +45,16 @@ const ADAPTERS: ProviderAdapter[] = [
   dashscopeAdapter,
   mimoAdapter,
   openrouterAdapter,
+  murekaAdapter,
+  minimaxAdapter,
+  tencentAdapter,
   pexelsAdapter,
   pixabayAdapter,
   braveAdapter,
   tavilyAdapter,
+  unsplashAdapter,
+  coverrAdapter,
+  freesoundAdapter,
 ];
 
 const byId = new Map(ADAPTERS.map((a) => [a.id, a]));

@@ -1,5 +1,14 @@
 import type { ProviderAdapter, RunContext, RunResult } from './types.ts';
-import { allowStub, fetchOk, stubAudio, storeAudioMp3, textOf } from './common.ts';
+import {
+  allowStub,
+  fetchOk,
+  finalizeQwenWav,
+  sleep,
+  stubAudio,
+  storeAudioMp3,
+  storeBinary,
+  textOf,
+} from './common.ts';
 
 async function openAiStyleTts(
   ctx: RunContext,
@@ -69,34 +78,108 @@ function withStub(adapter: ProviderAdapter): ProviderAdapter {
   };
 }
 
+async function inworldTts(ctx: RunContext): Promise<RunResult> {
+  const base = (process.env.INWORLD_BASE_URL || 'https://api.inworld.ai').replace(/\/$/, '');
+  const voiceId = String(ctx.args.voiceId || 'Ashley');
+  const res = await fetchOk(
+    `${base}/tts/v1/voice`,
+    {
+      method: 'POST',
+      headers: {
+        authorization: `Basic ${ctx.apiKey}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({
+        text: textOf(ctx.args),
+        voiceId,
+        modelId: ctx.modelId || 'inworld-tts-1.5-max',
+        audioConfig: { audioEncoding: 'MP3', sampleRateHertz: 24000 },
+      }),
+    },
+    'Inworld TTS',
+  );
+  const json = (await res.json()) as { audioContent?: string };
+  if (!json.audioContent) throw new Error('Inworld returned no audio');
+  return storeAudioMp3('assets/audio/vo/inworld.mp3', Buffer.from(json.audioContent, 'base64'), {
+    provider: 'inworld',
+    mode: 'live',
+    verb: 'tts',
+    model: ctx.modelId,
+    voiceId,
+  });
+}
+
+async function inworldVideo(ctx: RunContext): Promise<RunResult> {
+  const base = (process.env.INWORLD_BASE_URL || 'https://api.inworld.ai').replace(/\/$/, '');
+  const prompt = textOf(ctx.args);
+  const apiModel =
+    ctx.modelId.includes('/') || ctx.modelId.startsWith('inworld/')
+      ? ctx.modelId
+      : `inworld/models/${ctx.modelId || 'minimax-h3-turbo'}`;
+  const secondsRaw = Number(ctx.args.duration ?? ctx.args.seconds ?? 5);
+  const seconds = Math.min(10, Math.max(5, Number.isFinite(secondsRaw) ? Math.round(secondsRaw) : 5));
+  const create = await fetchOk(
+    `${base}/v1/videos`,
+    {
+      method: 'POST',
+      headers: {
+        authorization: `Basic ${ctx.apiKey}`,
+        'content-type': 'application/json',
+        'idempotency-key': globalThis.crypto.randomUUID(),
+      },
+      body: JSON.stringify({
+        model: apiModel,
+        prompt,
+        seconds,
+        resolution: String(ctx.args.resolution || '768p'),
+      }),
+      signal: AbortSignal.timeout(60_000),
+    },
+    'Inworld Video',
+  );
+  const job = (await create.json()) as {
+    id?: string;
+    status?: string;
+    error?: { message?: string; code?: string };
+    output?: { videos?: Array<{ url?: string }> };
+  };
+  if (!job.id) throw new Error('Inworld did not take the video request');
+  const deadline = Date.now() + 18 * 60_000;
+  let state = job;
+  while (Date.now() < deadline) {
+    if (state.status === 'completed') {
+      const url = state.output?.videos?.[0]?.url;
+      if (!url) throw new Error('Inworld answered without the clip');
+      const file = await fetchOk(url, { method: 'GET', signal: AbortSignal.timeout(180_000) }, 'Inworld video download');
+      return storeBinary('assets/video/inworld.mp4', Buffer.from(await file.arrayBuffer()), 'video/mp4', {
+        provider: 'inworld',
+        mode: 'live',
+        verb: 'video',
+        model: ctx.modelId,
+        taskId: job.id,
+      });
+    }
+    if (['failed', 'cancelled'].includes(String(state.status))) {
+      throw new Error(state.error?.message || state.error?.code || `Inworld Video ${state.status}`);
+    }
+    await sleep(5_000);
+    const poll = await fetchOk(
+      `${base}/v1/videos/${encodeURIComponent(job.id)}`,
+      { method: 'GET', headers: { authorization: `Basic ${ctx.apiKey}` } },
+      'Inworld Video poll',
+    );
+    state = (await poll.json()) as typeof state;
+  }
+  throw new Error('Inworld Video timed out');
+}
+
 export const inworldAdapter: ProviderAdapter = withStub({
   id: 'inworld',
   verbs: ['tts', 'video'],
   async run(ctx) {
-    if (ctx.verb !== 'tts') throw new Error(`Inworld cloud adapter for ${ctx.verb} not wired`);
-    const res = await fetchOk(
-      'https://api.inworld.ai/tts/v1/voice',
-      {
-        method: 'POST',
-        headers: {
-          authorization: `Basic ${ctx.apiKey}`,
-          'content-type': 'application/json',
-        },
-        body: JSON.stringify({
-          text: textOf(ctx.args),
-          voiceId: ctx.args.voiceId || 'Ashley',
-          modelId: ctx.modelId,
-        }),
-      },
-      'Inworld TTS',
-    );
-    const buf = Buffer.from(await res.arrayBuffer());
-    return storeAudioMp3('assets/audio/vo/inworld.mp3', buf, {
-      provider: 'inworld',
-      mode: 'live',
-      verb: 'tts',
-      model: ctx.modelId,
-    });
+    if (ctx.verb === 'tts') return inworldTts(ctx);
+    if (ctx.verb === 'video') return inworldVideo(ctx);
+    throw new Error(`Inworld does not support ${ctx.verb}`);
   },
 });
 
@@ -190,20 +273,344 @@ function parseDashscopeCreds(raw: string): { host: string | null; key: string } 
   return { host, key };
 }
 
-function dashscopeGenerationUrl(host: string | null): string {
+/** Root host for DashScope / Beijing MaaS (no /api/v1 suffix). */
+function dashscopeRoot(host: string | null): string {
   if (process.env.DASHSCOPE_BASE_URL) {
-    return `${process.env.DASHSCOPE_BASE_URL.replace(/\/$/, '')}/multimodal-generation/generation`;
+    return process.env.DASHSCOPE_BASE_URL.replace(/\/$/, '')
+      .replace(/\/compatible-mode\/v1$/i, '')
+      .replace(/\/api\/v1$/i, '');
   }
-  const baseHost = host || 'dashscope.aliyuncs.com';
-  return `https://${baseHost}/api/v1/services/aigc/multimodal-generation/generation`;
+  if (host) return `https://${host}`;
+  const workspace =
+    process.env.DASHSCOPE_WORKSPACE_ID ||
+    process.env.HAPPYWAN_WORKSPACE_ID ||
+    process.env.WAN_WORKSPACE_ID ||
+    '';
+  if (workspace) return `https://${workspace}.cn-beijing.maas.aliyuncs.com`;
+  return 'https://dashscope.aliyuncs.com';
+}
+
+function dashscopeGenerationUrl(host: string | null): string {
+  return `${dashscopeRoot(host)}/api/v1/services/aigc/multimodal-generation/generation`;
+}
+
+function dashscopeSpeechUrl(host: string | null): string {
+  return `${dashscopeRoot(host)}/api/v1/services/audio/tts/SpeechSynthesizer`;
+}
+
+function dashscopeVideoCreateUrl(host: string | null): string {
+  return `${dashscopeRoot(host)}/api/v1/services/aigc/video-generation/video-synthesis`;
+}
+
+function dashscopeTaskUrl(host: string | null, taskId: string): string {
+  return `${dashscopeRoot(host)}/api/v1/tasks/${encodeURIComponent(taskId)}`;
+}
+
+/** DashScope native size uses `width*height` (not `x`). */
+function dashscopeImageSize(args: Record<string, unknown>): string | undefined {
+  const raw = String(args.size || args.resolution || '').trim();
+  if (/^\d+\*\d+$/.test(raw)) return raw;
+  if (/^\d+x\d+$/i.test(raw)) return raw.replace(/x/i, '*');
+  const ratio = String(args.ratio || args.aspect || '16:9').replace(/\s/g, '');
+  const map: Record<string, string> = {
+    '16:9': '1664*928',
+    '9:16': '928*1664',
+    '1:1': '1328*1328',
+    '4:3': '1472*1104',
+    '3:4': '1104*1472',
+  };
+  return map[ratio];
+}
+
+function imageUrlFromDashscope(json: Record<string, unknown>): string | null {
+  const output = json.output as Record<string, unknown> | undefined;
+  const choices = output?.choices as Array<{ message?: { content?: unknown } }> | undefined;
+  const content = choices?.[0]?.message?.content;
+  if (Array.isArray(content)) {
+    for (const part of content) {
+      if (part && typeof part === 'object' && typeof (part as { image?: string }).image === 'string') {
+        return (part as { image: string }).image;
+      }
+    }
+  }
+  const results = output?.results as Array<{ url?: string }> | undefined;
+  if (typeof results?.[0]?.url === 'string') return results[0].url;
+  if (typeof output?.image === 'string') return output.image as string;
+  return null;
+}
+
+async function dashscopeImage(ctx: {
+  apiKey: string;
+  modelId: string;
+  args: Record<string, unknown>;
+  inputs?: unknown[];
+}) {
+  const { host, key } = parseDashscopeCreds(ctx.apiKey);
+  const endpoint = dashscopeGenerationUrl(host);
+  const prompt = textOf(ctx.args);
+  const size = dashscopeImageSize(ctx.args);
+  const content: Array<Record<string, string>> = [];
+  // Optional reference images (Flow / canvas image-to-image).
+  for (const input of Array.isArray(ctx.inputs) ? ctx.inputs : []) {
+    const row = input as { url?: string; path?: string };
+    if (typeof row?.url === 'string' && row.url) content.push({ image: row.url });
+  }
+  for (const keyName of ['ref', 'image', 'input-reference'] as const) {
+    const v = ctx.args[keyName];
+    const urls = Array.isArray(v) ? v : v ? [v] : [];
+    for (const u of urls) if (typeof u === 'string' && /^https?:\/\//i.test(u)) content.push({ image: u });
+  }
+  content.push({ text: prompt });
+
+  const res = await fetchOk(
+    endpoint,
+    {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${key}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({
+        model: ctx.modelId,
+        input: { messages: [{ role: 'user', content }] },
+        parameters: {
+          ...(size ? { size } : {}),
+          n: 1,
+        },
+      }),
+      signal: AbortSignal.timeout(180_000),
+    },
+    'DashScope Image',
+  );
+  const json = (await res.json()) as Record<string, unknown>;
+  const imageUrl = imageUrlFromDashscope(json);
+  if (!imageUrl) {
+    throw new Error(`DashScope Image returned no image URL: ${JSON.stringify(json).slice(0, 400)}`);
+  }
+  const file = await fetchOk(imageUrl, { method: 'GET', signal: AbortSignal.timeout(120_000) }, 'DashScope Image download');
+  const buf = Buffer.from(await file.arrayBuffer());
+  const contentType = file.headers.get('content-type') || 'image/png';
+  const ext = contentType.includes('jpeg') || contentType.includes('jpg') ? 'jpg' : contentType.includes('webp') ? 'webp' : 'png';
+  return storeBinary(`assets/image/dashscope/${ctx.modelId}.${ext}`, buf, contentType, {
+    provider: 'dashscope',
+    mode: 'live',
+    verb: 'image',
+    model: ctx.modelId,
+    host: host || 'dashscope.aliyuncs.com',
+    size: size || null,
+  });
+}
+
+async function dashscopeTts(ctx: RunContext): Promise<RunResult> {
+  const { host, key } = parseDashscopeCreds(ctx.apiKey);
+  const voice = String(ctx.args.voiceId || process.env.COSYVOICE_DEFAULT_VOICE || '').trim();
+  if (!voice) {
+    throw new Error(
+      'CosyVoice requires voiceId (复刻/设计得到的 voice_id；可设 COSYVOICE_DEFAULT_VOICE)',
+    );
+  }
+  const rateRaw = Number(ctx.args.speed ?? ctx.args.rate);
+  const rate = Number.isFinite(rateRaw) ? Math.min(2, Math.max(0.5, rateRaw)) : undefined;
+  const res = await fetchOk(
+    dashscopeSpeechUrl(host),
+    {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${key}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({
+        model: ctx.modelId || 'cosyvoice-v3.5-plus',
+        input: {
+          text: textOf(ctx.args),
+          voice,
+          format: 'mp3',
+          sample_rate: 24000,
+          ...(rate != null ? { rate } : {}),
+        },
+      }),
+      signal: AbortSignal.timeout(180_000),
+    },
+    'DashScope CosyVoice',
+  );
+  const result = (await res.json()) as {
+    code?: string | number;
+    message?: string;
+    output?: { audio?: { url?: string; data?: string } };
+  };
+  if (result.code != null && String(result.code) !== '0' && result.message) {
+    throw new Error(result.message);
+  }
+  const data = result.output?.audio?.data?.trim();
+  if (data) {
+    return storeAudioMp3('assets/audio/vo/cosyvoice.mp3', Buffer.from(data, 'base64'), {
+      provider: 'dashscope',
+      mode: 'live',
+      verb: 'tts',
+      model: ctx.modelId,
+      voice,
+    });
+  }
+  const url = result.output?.audio?.url?.trim();
+  if (!url) throw new Error('CosyVoice returned no audio');
+  const file = await fetchOk(url, { method: 'GET', signal: AbortSignal.timeout(120_000) }, 'CosyVoice download');
+  return storeAudioMp3('assets/audio/vo/cosyvoice.mp3', Buffer.from(await file.arrayBuffer()), {
+    provider: 'dashscope',
+    mode: 'live',
+    verb: 'tts',
+    model: ctx.modelId,
+    voice,
+  });
+}
+
+async function dashscopeQwenAudio(ctx: RunContext): Promise<RunResult> {
+  const { host, key } = parseDashscopeCreds(ctx.apiKey);
+  const prompt = textOf(ctx.args);
+  const sec = Number(ctx.args.duration ?? ctx.args.seconds);
+  const asked =
+    Number.isFinite(sec) && sec > 0
+      ? `${prompt}\n\nAim for a total length of ${Math.min(120, Math.round(sec))} seconds.`
+      : prompt;
+  const model = ctx.modelId || 'qwen-audio-3.1-tts-next';
+  const res = await fetchOk(
+    dashscopeSpeechUrl(host),
+    {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${key}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({
+        model,
+        input: { text_prompt: asked.slice(0, 3000), format: 'wav' },
+      }),
+      signal: AbortSignal.timeout(180_000),
+    },
+    'DashScope Qwen Audio',
+  );
+  const body = (await res.json()) as { output?: { audio?: { url?: string } }; code?: string; message?: string };
+  if (body.code && body.message) throw new Error(body.message);
+  const url = body.output?.audio?.url;
+  if (!url) throw new Error('DashScope Qwen Audio returned no URL');
+  const file = await fetchOk(url, { method: 'GET', signal: AbortSignal.timeout(120_000) }, 'Qwen Audio download');
+  const raw = Buffer.from(await file.arrayBuffer());
+  const bytes = finalizeQwenWav(raw) || raw;
+  const folder = ctx.verb === 'sfx' ? 'sfx' : 'music';
+  return storeBinary(`assets/audio/${folder}/dashscope.wav`, bytes, 'audio/wav', {
+    provider: 'dashscope',
+    mode: 'live',
+    verb: ctx.verb,
+    model,
+  });
+}
+
+async function dashscopeVideo(ctx: RunContext): Promise<RunResult> {
+  const { host, key } = parseDashscopeCreds(ctx.apiKey);
+  const rootHost = host || '';
+  if (!rootHost && !process.env.DASHSCOPE_BASE_URL && !process.env.DASHSCOPE_WORKSPACE_ID && !process.env.HAPPYWAN_WORKSPACE_ID) {
+    // HappyWan requires Beijing MaaS workspace host; public dashscope.aliyuncs.com often rejects async video.
+    const guessed = dashscopeRoot(host);
+    if (/dashscope(?:-intl|-us)?\.aliyuncs\.com$/i.test(new URL(guessed).hostname)) {
+      throw new Error(
+        'HappyWan 需业务空间 MaaS 域名：平台密钥写成 workspace.cn-beijing.maas.aliyuncs.com:sk-…（或设 DASHSCOPE_WORKSPACE_ID）',
+      );
+    }
+  }
+  const authHeaders = {
+    authorization: `Bearer ${key}`,
+    'content-type': 'application/json',
+  };
+  const durationRaw = Number(ctx.args.duration ?? ctx.args.seconds ?? 5);
+  const duration = Math.min(45, Math.max(1, Number.isFinite(durationRaw) ? Math.round(durationRaw) : 5));
+  const resolution = String(ctx.args.resolution || '720p').toUpperCase().replace(/P$/, 'P');
+  const resLabel = ['480P', '720P', '1080P'].includes(resolution) ? resolution : '720P';
+  const media: Array<{ type: string; url: string }> = [];
+  for (const input of Array.isArray(ctx.inputs) ? ctx.inputs : []) {
+    const row = input as { url?: string; type?: string };
+    if (typeof row?.url === 'string' && row.url) {
+      media.push({ type: row.type || 'reference_image', url: row.url });
+    }
+  }
+  for (const keyName of ['ref', 'image', 'input-reference'] as const) {
+    const v = ctx.args[keyName];
+    const urls = Array.isArray(v) ? v : v ? [v] : [];
+    for (const u of urls) {
+      if (typeof u === 'string' && /^https?:\/\//i.test(u)) media.push({ type: 'reference_image', url: u });
+    }
+  }
+  const parameters: Record<string, unknown> = {
+    duration,
+    resolution: resLabel,
+    ratio: String(ctx.args.ratio || ctx.args.aspect || '16:9'),
+    audio: ctx.args.audio !== false,
+  };
+  if (media.length) {
+    const hasFrames = media.some((m) => m.type === 'first_frame' || m.type === 'last_frame');
+    parameters.reference_task_type = hasFrames ? 'auto' : 'reference';
+  }
+  const create = await fetchOk(
+    dashscopeVideoCreateUrl(host),
+    {
+      method: 'POST',
+      headers: { ...authHeaders, 'X-DashScope-Async': 'enable' },
+      body: JSON.stringify({
+        model: ctx.modelId || 'happywan',
+        input: { prompt: textOf(ctx.args), ...(media.length ? { media } : {}) },
+        parameters,
+      }),
+      signal: AbortSignal.timeout(60_000),
+    },
+    'DashScope HappyWan',
+  );
+  const created = (await create.json()) as Record<string, unknown>;
+  let output =
+    created.output && typeof created.output === 'object'
+      ? (created.output as Record<string, unknown>)
+      : created;
+  const taskId = String(output.task_id ?? created.task_id ?? '');
+  if (!taskId) throw new Error('HappyWan did not return a task id');
+
+  const deadline = Date.now() + 18 * 60_000;
+  while (Date.now() < deadline) {
+    const status = String(output.task_status ?? '').toUpperCase();
+    if (status === 'SUCCEEDED') {
+      const url = String(output.video_url ?? '');
+      if (!url) throw new Error('HappyWan succeeded without video_url');
+      const file = await fetchOk(url, { method: 'GET', signal: AbortSignal.timeout(180_000) }, 'HappyWan download');
+      return storeBinary('assets/video/happywan.mp4', Buffer.from(await file.arrayBuffer()), 'video/mp4', {
+        provider: 'dashscope',
+        mode: 'live',
+        verb: 'video',
+        model: ctx.modelId,
+        taskId,
+      });
+    }
+    if (['FAILED', 'CANCELED', 'CANCELLED', 'UNKNOWN'].includes(status)) {
+      throw new Error(String(output.message ?? output.code ?? `HappyWan ${status || 'failed'}`));
+    }
+    await sleep(15_000);
+    const polled = await fetchOk(
+      dashscopeTaskUrl(host, taskId),
+      { method: 'GET', headers: authHeaders },
+      'HappyWan poll',
+    );
+    const json = (await polled.json()) as Record<string, unknown>;
+    output =
+      json.output && typeof json.output === 'object' ? (json.output as Record<string, unknown>) : json;
+  }
+  throw new Error('HappyWan generation timed out');
 }
 
 export const dashscopeAdapter: ProviderAdapter = withStub({
   id: 'dashscope',
-  verbs: ['asr', 'music', 'sfx'],
+  verbs: ['asr', 'music', 'sfx', 'image', 'tts', 'video'],
   async run(ctx) {
     const { host, key } = parseDashscopeCreds(ctx.apiKey);
     const endpoint = dashscopeGenerationUrl(host);
+    if (ctx.verb === 'image') return dashscopeImage(ctx);
+    if (ctx.verb === 'tts') return dashscopeTts(ctx);
+    if (ctx.verb === 'video') return dashscopeVideo(ctx);
+    if (ctx.verb === 'music' || ctx.verb === 'sfx') return dashscopeQwenAudio(ctx);
     if (ctx.verb === 'asr') {
       const audioUrl = String(ctx.args.url || ctx.args.audioUrl || '');
       if (!audioUrl) throw new Error('DashScope ASR requires audio url');
@@ -234,7 +641,7 @@ export const dashscopeAdapter: ProviderAdapter = withStub({
         },
       };
     }
-    throw new Error(`DashScope ${ctx.verb} endpoint needs product-specific wiring`);
+    throw new Error(`DashScope does not support ${ctx.verb}`);
   },
 });
 

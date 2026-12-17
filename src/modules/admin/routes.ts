@@ -7,6 +7,7 @@ import { HttpError, jsonError } from '../../lib/errors.ts';
 import { adjustCredits } from '../billing/wallet.ts';
 import { requireAdmin } from '../auth/middleware.ts';
 import { CLOUD_PROVIDERS, SERVICE_VERBS } from '../providers/catalog.ts';
+import { probePlatformKey } from '../providers/key-probe.ts';
 import { listedAdapters } from '../providers/router.ts';
 import {
   readSystemSettingsAdmin,
@@ -191,11 +192,14 @@ adminRoutes.put('/api/admin/keys/:provider', requireAdmin, async (c) => {
   try {
     const body = await c.req.json<{ apiKey?: string }>();
     if (!body.apiKey) throw new HttpError(400, 'apiKey required');
+    const provider = c.req.param('provider');
+    // Format + live auth probe; refuse before writing platform_keys.
+    const apiKey = await probePlatformKey(provider, body.apiKey);
     await query(
       `INSERT INTO platform_keys (id, provider, api_key, updated_at)
        VALUES ($1,$2,$3,$4)
        ON CONFLICT (provider) DO UPDATE SET api_key = EXCLUDED.api_key, updated_at = EXCLUDED.updated_at`,
-      [id('pkey'), c.req.param('provider'), body.apiKey, now()],
+      [id('pkey'), provider, apiKey, now()],
     );
     return c.json({ ok: true });
   } catch (e) {
