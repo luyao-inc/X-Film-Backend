@@ -13,8 +13,9 @@ export async function storeAudioMp3(
   const stored = await storeResultBytes(path, buf, 'audio/mpeg');
   return {
     files: [{ path, url: stored.url, contentType: 'audio/mpeg' }],
-    index: [],
-    receipt,
+    index: [{ src: path, kind: 'audio' }],
+    // Desktop Flow reads receipt.src (openfilm makeMedia / receiptOf).
+    receipt: { ...receipt, src: path },
   };
 }
 
@@ -25,10 +26,18 @@ export async function storeBinary(
   receipt: Record<string, unknown>,
 ): Promise<RunResult> {
   const stored = await storeResultBytes(path, buf, contentType);
+  const kind = contentType.startsWith('video/')
+    ? 'video'
+    : contentType.startsWith('image/')
+      ? 'image'
+      : contentType.startsWith('audio/')
+        ? 'audio'
+        : 'file';
   return {
     files: [{ path, url: stored.url, contentType }],
-    index: [],
-    receipt,
+    index: [{ src: path, kind }],
+    // Desktop Flow reads receipt.src (openfilm makeMedia / receiptOf).
+    receipt: { ...receipt, src: path },
   };
 }
 

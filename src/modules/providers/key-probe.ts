@@ -395,7 +395,7 @@ async function runProbe(provider: string, apiKey: string): Promise<ProbeResult> 
       }
     case 'sand':
       try {
-        const root = (process.env.SAND_API_URL || process.env.SANDAI_BASE_URL || 'https://api.sand.ai').replace(
+        const root = (process.env.SAND_API_URL || process.env.SANDAI_BASE_URL || 'https://api.sandai.cn').replace(
           /\/$/,
           '',
         );

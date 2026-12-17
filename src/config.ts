@@ -38,7 +38,18 @@ export const config = {
   databaseUrl: process.env.DATABASE_URL || 'postgres://xfilm:xfilm@127.0.0.1:5437/xfilm',
   redisUrl: process.env.REDIS_URL || '',
   s3: {
+    /** Internal endpoint the API container uses (e.g. http://minio:9000). */
     endpoint: process.env.S3_ENDPOINT || '',
+    /**
+     * Host-reachable endpoint for presigned PUT/GET URLs handed to desktop clients.
+     * Defaults to stripping the bucket suffix from S3_PUBLIC_URL (e.g. http://127.0.0.1:9020).
+     */
+    signEndpoint: (
+      process.env.S3_SIGN_ENDPOINT ||
+      process.env.S3_PUBLIC_ENDPOINT ||
+      (process.env.S3_PUBLIC_URL || '').replace(/\/[^/]+\/?$/, '') ||
+      ''
+    ).replace(/\/$/, ''),
     region: process.env.S3_REGION || 'us-east-1',
     accessKey: process.env.S3_ACCESS_KEY || 'xfilmminio',
     secretKey: process.env.S3_SECRET_KEY || 'xfilmminio123',

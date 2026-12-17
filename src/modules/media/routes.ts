@@ -2,7 +2,7 @@ import { Hono } from 'hono';
 import { query } from '../../db/pool.ts';
 import { id, now } from '../../lib/crypto.ts';
 import { HttpError, jsonError } from '../../lib/errors.ts';
-import { createUpload } from '../../lib/s3.ts';
+import { createUpload, publicUrlFor, readObjectBytes } from '../../lib/s3.ts';
 import { chargeCredits, refundCredits } from '../billing/wallet.ts';
 import { quoteMediaCredits, toPricingEntry } from '../billing/model-lookup.ts';
 import { quoteChargeCredits } from '../billing/credit-quote.ts';
@@ -10,6 +10,48 @@ import type { ModelVendorPricing } from '../billing/vendor-model-pricing.ts';
 import { requireApiKey } from '../auth/middleware.ts';
 import { CLOUD_PROVIDERS } from '../providers/catalog.ts';
 import { runProviderMedia } from '../providers/router.ts';
+
+type RunInput = { path?: string; upload?: string; url?: string; base64?: string };
+
+/** Resolve desktop upload ids to public URLs (+ bytes for vendors that cannot fetch localhost MinIO). */
+async function resolveRunInputs(inputs: unknown[] | undefined): Promise<RunInput[]> {
+  if (!Array.isArray(inputs) || !inputs.length) return [];
+  const out: RunInput[] = [];
+  for (const raw of inputs) {
+    const row = (raw && typeof raw === 'object' ? raw : {}) as RunInput;
+    const path = typeof row.path === 'string' ? row.path : '';
+    if (typeof row.base64 === 'string' && row.base64) {
+      out.push({ path, base64: row.base64, url: row.url });
+      continue;
+    }
+    if (typeof row.url === 'string' && row.url) {
+      out.push({ path, url: row.url, upload: row.upload });
+      continue;
+    }
+    if (typeof row.upload === 'string' && row.upload) {
+      const found = await query<{ object_key: string }>(
+        `SELECT object_key FROM media_uploads WHERE id = $1`,
+        [row.upload],
+      );
+      const objectKey = found.rows[0]?.object_key;
+      if (!objectKey) {
+        out.push({ path, upload: row.upload });
+        continue;
+      }
+      const url = publicUrlFor(objectKey);
+      let base64: string | undefined;
+      try {
+        base64 = (await readObjectBytes(objectKey)).toString('base64');
+      } catch {
+        /* adapters may still use the public URL when reachable */
+      }
+      out.push({ path, upload: row.upload, url, ...(base64 ? { base64 } : {}) });
+      continue;
+    }
+    out.push({ path, upload: row.upload, url: row.url });
+  }
+  return out;
+}
 
 export const mediaRoutes = new Hono();
 
@@ -209,14 +251,29 @@ async function executeRun(runKey: string) {
       `SELECT provider, model_id FROM platform_defaults WHERE verb = $1`,
       [run.verb],
     );
+    const inputs = await resolveRunInputs(run.request?.inputs);
     const result = await runProviderMedia({
       verb: run.verb,
       model: run.model,
       args: (run.request?.args || {}) as Record<string, unknown>,
-      inputs: run.request?.inputs,
+      inputs,
       fallbackProvider: def.rows[0]?.provider,
       fallbackModelId: def.rows[0]?.model_id,
     });
+
+    // Ensure desktop Flow can resolve the landed asset path from the receipt.
+    const firstPath =
+      Array.isArray(result.files) && result.files[0] && typeof result.files[0].path === 'string'
+        ? result.files[0].path
+        : null;
+    if (firstPath) {
+      const receipt =
+        result.receipt && typeof result.receipt === 'object' && !Array.isArray(result.receipt)
+          ? { ...(result.receipt as Record<string, unknown>) }
+          : {};
+      if (typeof receipt.src !== 'string' || !receipt.src) receipt.src = firstPath;
+      result.receipt = receipt;
+    }
 
     await query(
       `UPDATE media_runs SET status = 'done', result = $2::jsonb, updated_at = $3 WHERE key = $1`,

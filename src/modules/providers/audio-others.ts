@@ -1,3 +1,6 @@
+import { randomUUID } from 'node:crypto';
+import { config } from '../../config.ts';
+import { readObjectBytes } from '../../lib/s3.ts';
 import type { ProviderAdapter, RunContext, RunResult } from './types.ts';
 import {
   allowStub,
@@ -306,6 +309,157 @@ function dashscopeTaskUrl(host: string | null, taskId: string): string {
   return `${dashscopeRoot(host)}/api/v1/tasks/${encodeURIComponent(taskId)}`;
 }
 
+function dashscopeMimeOf(pathOrUrl: string): string {
+  const lower = pathOrUrl.toLowerCase().split('?')[0] || '';
+  if (lower.endsWith('.png')) return 'image/png';
+  if (lower.endsWith('.webp')) return 'image/webp';
+  if (lower.endsWith('.gif')) return 'image/gif';
+  if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return 'image/jpeg';
+  if (lower.endsWith('.bmp')) return 'image/bmp';
+  if (lower.endsWith('.mp4')) return 'video/mp4';
+  if (lower.endsWith('.webm')) return 'video/webm';
+  if (lower.endsWith('.mp3')) return 'audio/mpeg';
+  if (lower.endsWith('.wav')) return 'audio/wav';
+  return 'application/octet-stream';
+}
+
+/** Aliyun cannot fetch localhost / LAN MinIO; those must go through DashScope temp OSS. */
+function needsDashscopeTempUpload(url: string): boolean {
+  try {
+    const u = new URL(url);
+    if (u.protocol === 'oss:') return false;
+    if (u.protocol === 'data:') return false;
+    const h = u.hostname.toLowerCase();
+    if (h === 'localhost' || h === '127.0.0.1' || h === '::1' || h === 'host.docker.internal') return true;
+    if (/^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(h)) return true;
+    return false;
+  } catch {
+    return true;
+  }
+}
+
+/** Upload bytes to DashScope temporary OSS; returns `oss://…` usable with OssResourceResolve. */
+async function dashscopeTempOssUpload(opts: {
+  root: string;
+  apiKey: string;
+  model: string;
+  bytes: Buffer;
+  filename: string;
+  contentType: string;
+}): Promise<string> {
+  const policyRes = await fetchOk(
+    `${opts.root}/api/v1/uploads?action=getPolicy&model=${encodeURIComponent(opts.model)}`,
+    {
+      method: 'GET',
+      headers: { authorization: `Bearer ${opts.apiKey}` },
+      signal: AbortSignal.timeout(30_000),
+    },
+    'DashScope upload policy',
+  );
+  const policyJson = (await policyRes.json()) as {
+    data?: {
+      upload_dir?: string;
+      upload_host?: string;
+      oss_access_key_id?: string;
+      signature?: string;
+      policy?: string;
+      x_oss_object_acl?: string;
+      x_oss_forbid_overwrite?: string;
+      max_file_size_mb?: number;
+    };
+  };
+  const data = policyJson.data;
+  if (!data?.upload_dir || !data.upload_host || !data.oss_access_key_id || !data.signature || !data.policy) {
+    throw new Error('DashScope did not grant a temporary upload policy');
+  }
+  const limitMb = Number(data.max_file_size_mb);
+  if (Number.isFinite(limitMb) && limitMb > 0 && opts.bytes.byteLength > limitMb * 1024 * 1024) {
+    throw new Error(`Reference exceeds DashScope temporary upload limit (${limitMb} MB)`);
+  }
+  const safeName = opts.filename.replace(/[^\w.-]+/g, '_').slice(0, 80) || `ref-${randomUUID()}.bin`;
+  const object = `${data.upload_dir}/${safeName}`;
+  const form = new FormData();
+  form.set('OSSAccessKeyId', data.oss_access_key_id);
+  form.set('Signature', data.signature);
+  form.set('policy', data.policy);
+  form.set('x-oss-object-acl', data.x_oss_object_acl || 'private');
+  form.set('x-oss-forbid-overwrite', data.x_oss_forbid_overwrite || 'true');
+  form.set('key', object);
+  form.set('success_action_status', '200');
+  form.set('file', new Blob([new Uint8Array(opts.bytes)], { type: opts.contentType }), safeName);
+  const uploaded = await fetchOk(
+    data.upload_host,
+    { method: 'POST', body: form, signal: AbortSignal.timeout(180_000) },
+    'DashScope temp OSS upload',
+  );
+  await uploaded.body?.cancel().catch(() => undefined);
+  return `oss://${object}`;
+}
+
+/** Map host-facing MinIO public URL → S3 object key (API reads via Docker DNS `minio`). */
+function objectKeyFromPublicUrl(url: string): string | null {
+  const publicBase = (config.s3.publicUrl || '').replace(/\/$/, '');
+  if (publicBase && url.startsWith(`${publicBase}/`)) {
+    return decodeURIComponent(url.slice(publicBase.length + 1).split('?')[0] || '');
+  }
+  try {
+    const u = new URL(url);
+    // http://127.0.0.1:9020/xfilm/<objectKey>
+    const parts = u.pathname.replace(/^\/+/, '').split('/');
+    if (parts[0] === config.s3.bucket && parts.length > 1) return parts.slice(1).join('/');
+  } catch {
+    /* ignore */
+  }
+  return null;
+}
+
+async function resolveHappyWanMediaUrl(opts: {
+  root: string;
+  apiKey: string;
+  model: string;
+  url: string;
+  pathHint?: string;
+  base64?: string;
+}): Promise<string> {
+  if (!needsDashscopeTempUpload(opts.url) && !opts.base64) return opts.url;
+
+  let bytes: Buffer | null = null;
+  if (typeof opts.base64 === 'string' && opts.base64) {
+    bytes = Buffer.from(opts.base64, 'base64');
+  }
+  if (!bytes?.length) {
+    const objectKey = objectKeyFromPublicUrl(opts.url);
+    if (objectKey) {
+      try {
+        bytes = await readObjectBytes(objectKey);
+      } catch {
+        bytes = null;
+      }
+    }
+  }
+  if (!bytes?.length) {
+    const file = await fetchOk(
+      opts.url,
+      { method: 'GET', signal: AbortSignal.timeout(120_000) },
+      'HappyWan ref download',
+    );
+    bytes = Buffer.from(await file.arrayBuffer());
+  }
+  if (!bytes?.length) {
+    throw new Error(`HappyWan reference has no bytes for ${opts.pathHint || opts.url}`);
+  }
+  const name =
+    (opts.pathHint || opts.url).split(/[/\\]/).pop()?.split('?')[0] || `ref-${randomUUID()}.png`;
+  return dashscopeTempOssUpload({
+    root: opts.root,
+    apiKey: opts.apiKey,
+    model: opts.model,
+    bytes,
+    filename: name,
+    contentType: dashscopeMimeOf(name),
+  });
+}
+
 /** DashScope native size uses `width*height` (not `x`). */
 function dashscopeImageSize(args: Record<string, unknown>): string | undefined {
   const raw = String(args.size || args.resolution || '').trim();
@@ -506,16 +660,7 @@ async function dashscopeQwenAudio(ctx: RunContext): Promise<RunResult> {
 
 async function dashscopeVideo(ctx: RunContext): Promise<RunResult> {
   const { host, key } = parseDashscopeCreds(ctx.apiKey);
-  const rootHost = host || '';
-  if (!rootHost && !process.env.DASHSCOPE_BASE_URL && !process.env.DASHSCOPE_WORKSPACE_ID && !process.env.HAPPYWAN_WORKSPACE_ID) {
-    // HappyWan requires Beijing MaaS workspace host; public dashscope.aliyuncs.com often rejects async video.
-    const guessed = dashscopeRoot(host);
-    if (/dashscope(?:-intl|-us)?\.aliyuncs\.com$/i.test(new URL(guessed).hostname)) {
-      throw new Error(
-        'HappyWan 需业务空间 MaaS 域名：平台密钥写成 workspace.cn-beijing.maas.aliyuncs.com:sk-…（或设 DASHSCOPE_WORKSPACE_ID）',
-      );
-    }
-  }
+  const root = dashscopeRoot(host);
   const authHeaders = {
     authorization: `Bearer ${key}`,
     'content-type': 'application/json',
@@ -524,19 +669,46 @@ async function dashscopeVideo(ctx: RunContext): Promise<RunResult> {
   const duration = Math.min(45, Math.max(1, Number.isFinite(durationRaw) ? Math.round(durationRaw) : 5));
   const resolution = String(ctx.args.resolution || '720p').toUpperCase().replace(/P$/, 'P');
   const resLabel = ['480P', '720P', '1080P'].includes(resolution) ? resolution : '720P';
-  const media: Array<{ type: string; url: string }> = [];
+  const model = ctx.modelId || 'happywan';
+  const rawMedia: Array<{ type: string; url: string; pathHint?: string; base64?: string }> = [];
   for (const input of Array.isArray(ctx.inputs) ? ctx.inputs : []) {
-    const row = input as { url?: string; type?: string };
+    const row = input as { url?: string; type?: string; path?: string; base64?: string };
     if (typeof row?.url === 'string' && row.url) {
-      media.push({ type: row.type || 'reference_image', url: row.url });
+      rawMedia.push({
+        type: row.type || 'reference_image',
+        url: row.url,
+        pathHint: row.path,
+        base64: row.base64,
+      });
+    } else if (typeof row?.base64 === 'string' && row.base64) {
+      rawMedia.push({
+        type: row.type || 'reference_image',
+        url: 'data:application/octet-stream;base64,',
+        pathHint: row.path,
+        base64: row.base64,
+      });
     }
   }
   for (const keyName of ['ref', 'image', 'input-reference'] as const) {
     const v = ctx.args[keyName];
     const urls = Array.isArray(v) ? v : v ? [v] : [];
     for (const u of urls) {
-      if (typeof u === 'string' && /^https?:\/\//i.test(u)) media.push({ type: 'reference_image', url: u });
+      if (typeof u === 'string' && /^https?:\/\//i.test(u)) {
+        rawMedia.push({ type: 'reference_image', url: u });
+      }
     }
+  }
+  const media: Array<{ type: string; url: string }> = [];
+  for (const item of rawMedia) {
+    const resolved = await resolveHappyWanMediaUrl({
+      root,
+      apiKey: key,
+      model,
+      url: item.url,
+      pathHint: item.pathHint,
+      base64: item.base64,
+    });
+    media.push({ type: item.type, url: resolved });
   }
   const parameters: Record<string, unknown> = {
     duration,
@@ -548,13 +720,18 @@ async function dashscopeVideo(ctx: RunContext): Promise<RunResult> {
     const hasFrames = media.some((m) => m.type === 'first_frame' || m.type === 'last_frame');
     parameters.reference_task_type = hasFrames ? 'auto' : 'reference';
   }
+  const useOss = media.some((m) => m.url.startsWith('oss://'));
   const create = await fetchOk(
     dashscopeVideoCreateUrl(host),
     {
       method: 'POST',
-      headers: { ...authHeaders, 'X-DashScope-Async': 'enable' },
+      headers: {
+        ...authHeaders,
+        'X-DashScope-Async': 'enable',
+        ...(useOss ? { 'X-DashScope-OssResourceResolve': 'enable' } : {}),
+      },
       body: JSON.stringify({
-        model: ctx.modelId || 'happywan',
+        model,
         input: { prompt: textOf(ctx.args), ...(media.length ? { media } : {}) },
         parameters,
       }),
