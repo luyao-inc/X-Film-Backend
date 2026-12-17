@@ -1,13 +1,20 @@
 import { Hono } from 'hono';
 import { query } from '../../db/pool.ts';
+import { communityBlobUrl } from '../../lib/community-blobs.ts';
 import { id, now } from '../../lib/crypto.ts';
+import { rewriteHostedSkillFields } from '../../lib/community-brand.ts';
 import { HttpError, jsonError } from '../../lib/errors.ts';
 import { optionalMember, requireApiKey } from '../auth/middleware.ts';
 
 export const communityRoutes = new Hono();
 
 const NAME_RE = /^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$/i;
-const MIRROR = (process.env.XFILM_COMMUNITY_MIRROR || 'https://xfilm.dev').replace(/\/+$/, '');
+/* Import-only upstream for seed / optional film·tutorial proxy. Discover skills use local MinIO. */
+const MIRROR = (process.env.XFILM_COMMUNITY_MIRROR || '').replace(/\/+$/, '');
+function requireMirror() {
+  if (!MIRROR) throw new HttpError(503, 'Community mirror is not configured (set XFILM_COMMUNITY_MIRROR for import/proxy).');
+  return MIRROR;
+}
 
 async function catalogPayload(id: string) {
   const res = await query<{ payload: unknown }>(
@@ -36,7 +43,7 @@ async function loadEntries() {
 }
 
 function entryPayload(row: EntryRow) {
-  const base = row.payload && typeof row.payload === 'object' ? { ...(row.payload as Record<string, unknown>) } : {};
+  let base = row.payload && typeof row.payload === 'object' ? { ...(row.payload as Record<string, unknown>) } : {};
   base.owner = row.owner_name;
   if (typeof base.by === 'string') base.by = row.owner_name;
   /* Index lists `cover` as whether a picture exists; empty strings from import must not look like a cover URL. */
@@ -44,6 +51,10 @@ function entryPayload(row: EntryRow) {
     const cover = base.cover;
     if (typeof cover === 'string') base.cover = Boolean(cover.trim());
     else if (cover == null) base.cover = false;
+  }
+  /* Desktop Discover only accepts via=xfilm for hosted skills and films. */
+  if (row.kind === 'skill' || row.kind === 'example') {
+    base = rewriteHostedSkillFields(base, row.owner_name);
   }
   return base;
 }
@@ -122,58 +133,78 @@ async function resolveSource(kind: 'skill' | 'example' | 'tutorial', owner: stri
   return { owner, slug, github: null as string | null };
 }
 
-async function mirrorSkill(owner: string, slug: string, qs: string) {
-  const url = `${MIRROR}/v1/community/skills/${encodeURIComponent(owner)}/${encodeURIComponent(slug)}${qs}`;
-  const res = await fetch(url, {
-    headers: { accept: 'application/json' },
-    signal: AbortSignal.timeout(60_000),
+function skillFilesFromPayload(payload: Record<string, unknown>) {
+  const files = Array.isArray(payload.files) ? payload.files : [];
+  return files.flatMap((raw) => {
+    if (!raw || typeof raw !== 'object') return [];
+    const f = raw as Record<string, unknown>;
+    const path = typeof f.path === 'string' ? f.path : '';
+    const sha256 = typeof f.sha256 === 'string' ? f.sha256.toLowerCase() : '';
+    const bytes = typeof f.size === 'number' ? f.size : typeof f.bytes === 'number' ? f.bytes : NaN;
+    if (!path || !/^[a-f0-9]{64}$/.test(sha256) || !Number.isFinite(bytes)) return [];
+    return [{ path, bytes, sha256, url: communityBlobUrl(sha256) }];
   });
-  return res;
 }
 
-/**
- * Skill/plugin file manifests still live on the upstream blob host.
- * Proxy using the entry's source_owner/source_slug while xfilm owns the listing.
- */
+/** Hosted skill manifest from local community_entries; file bytes from local MinIO. */
 communityRoutes.get('/v1/community/skills/:owner/:name', async (c) => {
-  const owner = c.req.param('owner');
   const name = c.req.param('name');
-  const src = await resolveSource('skill', owner, name);
-  const version = c.req.query('version');
-  const qs = version ? `?version=${encodeURIComponent(version)}` : '';
-  const candidates = [...new Set([src.owner, src.github, owner, 'xfilm'].filter(Boolean))] as string[];
-  let res: Response | null = null;
-  for (const who of candidates) {
-    res = await mirrorSkill(who, src.slug, qs);
-    if (res.ok) break;
-  }
-  const body = await (res ?? new Response('{"error":"not_found"}', { status: 404 })).text();
-  return new Response(body, {
-    status: res?.status ?? 404,
-    headers: { 'content-type': 'application/json' },
+  const res = await query<{ payload: unknown; owner_name: string; slug: string }>(
+    `SELECT e.payload, e.slug, p.name AS owner_name
+     FROM community_entries e
+     JOIN community_profiles p ON p.member_id = e.owner_id
+     WHERE e.kind = 'skill' AND lower(e.slug) = lower($1)
+     LIMIT 1`,
+    [name],
+  );
+  const row = res.rows[0];
+  if (!row) throw new HttpError(404, 'No such skill is listed in the Community.');
+  const payload = rewriteHostedSkillFields(
+    row.payload && typeof row.payload === 'object' ? { ...(row.payload as Record<string, unknown>) } : {},
+    row.owner_name,
+  );
+  const files = skillFilesFromPayload(payload);
+  if (!files.length) throw new HttpError(404, 'Skill has no downloadable files.');
+  return c.json({
+    skill: {
+      owner: row.owner_name,
+      name: typeof payload.name === 'string' ? payload.name : row.slug,
+      kind: typeof payload.kind === 'string' ? payload.kind : 'skill',
+      version: typeof payload.version === 'string' ? payload.version : '0.0.0',
+      files,
+    },
   });
 });
 
 communityRoutes.get('/v1/community/versions', async (c) => {
-  let entry = c.req.query('entry');
+  const entry = c.req.query('entry');
   if (!entry) throw new HttpError(400, 'entry required');
   const m = /^(skill|example|tutorial|pack):([^/]+)\/(.+)$/i.exec(entry);
-  if (m) {
-    const kind = m[1]!.toLowerCase() === 'pack' ? 'skill' : (m[1]!.toLowerCase() as 'skill' | 'example' | 'tutorial');
-    if (kind === 'skill' || kind === 'example' || kind === 'tutorial') {
-      const src = await resolveSource(kind, m[2]!, m[3]!);
-      entry = `${m[1]!.toLowerCase()}:${src.owner}/${src.slug}`;
-    }
-  }
-  const url = `${MIRROR}/v1/community/versions?entry=${encodeURIComponent(entry)}`;
-  const res = await fetch(url, {
-    headers: { accept: 'application/json' },
-    signal: AbortSignal.timeout(15_000),
-  });
-  const body = await res.text();
-  return new Response(body, {
-    status: res.status,
-    headers: { 'content-type': res.headers.get('content-type') || 'application/json' },
+  if (!m) throw new HttpError(400, 'invalid entry');
+  const kind = m[1]!.toLowerCase() === 'pack' ? 'skill' : m[1]!.toLowerCase();
+  const slug = m[3]!;
+  const res = await query<{ payload: unknown; owner_name: string }>(
+    `SELECT e.payload, p.name AS owner_name
+     FROM community_entries e
+     JOIN community_profiles p ON p.member_id = e.owner_id
+     WHERE e.kind = $1 AND lower(e.slug) = lower($2)
+     LIMIT 1`,
+    [kind, slug],
+  );
+  const row = res.rows[0];
+  if (!row) throw new HttpError(404, 'entry not listed');
+  const payload = row.payload && typeof row.payload === 'object' ? (row.payload as Record<string, unknown>) : {};
+  const version = typeof payload.version === 'string' ? payload.version : '0.0.0';
+  const at =
+    typeof payload.updated === 'string'
+      ? payload.updated
+      : typeof payload.at === 'string'
+        ? payload.at
+        : new Date().toISOString();
+  return c.json({
+    entry: `skill:${row.owner_name}/${slug}`,
+    state: 'listed',
+    versions: [{ n: 1, version, at }],
   });
 });
 
@@ -182,7 +213,8 @@ communityRoutes.get('/v1/community/versions', async (c) => {
  * Desktop builds these URLs against the local API (`hostedAddress`), so we mirror the hop.
  */
 async function mirrorRedirect(path: string) {
-  const res = await fetch(`${MIRROR}${path}`, {
+  const base = requireMirror();
+  const res = await fetch(`${base}${path}`, {
     redirect: 'manual',
     signal: AbortSignal.timeout(30_000),
   });
@@ -201,7 +233,8 @@ async function mirrorRedirect(path: string) {
 }
 
 async function mirrorJson(path: string, timeoutMs = 60_000) {
-  const res = await fetch(`${MIRROR}${path}`, {
+  const base = requireMirror();
+  const res = await fetch(`${base}${path}`, {
     headers: { accept: 'application/json' },
     signal: AbortSignal.timeout(timeoutMs),
   });

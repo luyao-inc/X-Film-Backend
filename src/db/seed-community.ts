@@ -13,13 +13,18 @@
 import { config } from '../config.ts';
 import { closeDb, exec, query } from './pool.ts';
 import { hashPassword, id, now, randomToken } from '../lib/crypto.ts';
+import { importCommunityBlob } from '../lib/community-blobs.ts';
 import { rewriteBrandText, rewriteTutorialDocument } from '../lib/community-brand.ts';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 
-const MIRROR = (process.env.XFILM_COMMUNITY_MIRROR || 'https://xfilm.dev').replace(/\/+$/, '');
-const LIBRARY_MIRROR = (process.env.XFILM_LIBRARY_MIRROR || 'https://xfilm.dev/library').replace(/\/+$/, '');
+/**
+ * Upstream is an import source only (catalog + blob bytes into Postgres/MinIO).
+ * Runtime Discover never calls this host — it reads local entries and MinIO blobs.
+ */
+const MIRROR = (process.env.XFILM_COMMUNITY_MIRROR || 'https://openfilm.dev').replace(/\/+$/, '');
+const LIBRARY_MIRROR = (process.env.XFILM_LIBRARY_MIRROR || `${MIRROR}/library`).replace(/\/+$/, '');
 const META_ID = 'meta';
 const STATS_ID = 'stats';
 const LIBRARY_ID = 'library-v2';
@@ -135,11 +140,13 @@ function asArray(v: unknown): Json[] {
 }
 
 function rewriteOwnerFields(entry: Json, handle: string, kind?: string): Json {
-  // Desktop protocol: hosted community skills must use via=xfilm + xfilm.dev/@owner
+  // Desktop protocol: hosted skills/films must use via=xfilm + xfilm.dev/@owner
   // (GitHub `repo` alone makes uid/author hypit-ai/… even after owner is rewritten).
   const next: Json = { ...entry, owner: handle };
   if (typeof next.by === 'string') next.by = handle;
-  if (kind === 'skill' || next.via === 'xfilm' || next.via == null || next.via === '') {
+  const via = typeof next.via === 'string' ? next.via.trim().toLowerCase() : '';
+  const legacyVia = via === 'openfilm' || via === 'filmgo' || via === 'xfilm' || via === '';
+  if (kind === 'skill' || kind === 'example' || legacyVia) {
     next.via = 'xfilm';
     next.repo = `https://xfilm.dev/@${handle}`;
   }
@@ -312,6 +319,43 @@ async function upsertEntry(opts: {
   return true;
 }
 
+/** Pull skill file bytes into local MinIO from the import library host (by content hash). */
+export async function seedCommunityBlobs(opts: { force?: boolean } = {}) {
+  const rows = await query<{ payload: unknown }>(
+    `SELECT payload FROM community_entries WHERE kind = 'skill'`,
+  );
+  const hashes = new Set<string>();
+  for (const row of rows.rows) {
+    const payload = row.payload && typeof row.payload === 'object' ? (row.payload as Json) : {};
+    const files = Array.isArray(payload.files) ? payload.files : [];
+    for (const raw of files) {
+      if (!raw || typeof raw !== 'object') continue;
+      const sha = String((raw as Json).sha256 || '').toLowerCase();
+      if (/^[a-f0-9]{64}$/.test(sha)) hashes.add(sha);
+    }
+  }
+  let stored = 0;
+  let exists = 0;
+  let failed = 0;
+  const list = [...hashes];
+  console.log(`[seed-community] importing ${list.length} skill blobs into MinIO from ${LIBRARY_MIRROR} …`);
+  const queue = [...list];
+  const worker = async () => {
+    for (;;) {
+      const sha = queue.shift();
+      if (!sha) return;
+      const url = `${LIBRARY_MIRROR}/community/v1/blobs/${sha}`;
+      const result = await importCommunityBlob(sha, url, { force: opts.force });
+      if (result === 'stored') stored += 1;
+      else if (result === 'exists') exists += 1;
+      else failed += 1;
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(6, list.length || 1) }, () => worker()));
+  console.log(`[seed-community] skill blobs stored=${stored} exists=${exists} failed=${failed}`);
+  return { total: list.length, stored, exists, failed };
+}
+
 export async function seedCommunity(opts: { force?: boolean } = {}) {
   await ensureSchema();
   const { memberId, handle } = await ensureXfilmMember();
@@ -321,7 +365,8 @@ export async function seedCommunity(opts: { force?: boolean } = {}) {
     const library = await seedLibraryCatalog({ handle, force: false });
     if (Number(existing.rows[0]?.n || 0) > 0) {
       console.log('[seed-community] entries already present; pass --force to refresh');
-      return { skipped: true as const, memberId, handle, library };
+      const blobs = await seedCommunityBlobs({ force: false });
+      return { skipped: true as const, memberId, handle, library, blobs };
     }
   }
 
@@ -394,6 +439,7 @@ export async function seedCommunity(opts: { force?: boolean } = {}) {
 
   const library = await seedLibraryCatalog({ handle, force: true, at });
   const docs = await importTutorialDocuments();
+  const blobs = await seedCommunityBlobs({ force: Boolean(opts.force) });
 
   console.log(
     `[seed-community] stored ${n} entries (skills=${skills.length}, examples=${examples.length}, tutorials=${tutorials.length}, collections=${collections.length}) owned by @${handle}`,
@@ -408,6 +454,7 @@ export async function seedCommunity(opts: { force?: boolean } = {}) {
     collections: collections.length,
     library,
     docs,
+    blobs,
     source: MIRROR,
   };
 }
@@ -594,12 +641,18 @@ export async function seedLibraryCatalog(opts: { handle: string; force?: boolean
 if (process.argv[1]?.includes('seed-community')) {
   const force = process.argv.includes('--force');
   const docsOnly = process.argv.includes('--docs-only');
+  const blobsOnly = process.argv.includes('--blobs-only');
   const run = docsOnly
     ? async () => {
         await ensureSchema();
         return importTutorialDocuments();
       }
-    : async () => seedCommunity({ force });
+    : blobsOnly
+      ? async () => {
+          await ensureSchema();
+          return seedCommunityBlobs({ force });
+        }
+      : async () => seedCommunity({ force });
   run()
     .then(async (r) => {
       console.log('[seed-community] done', r);

@@ -1,11 +1,16 @@
 /**
  * Brand rewrites for community tutorial copy imported into Postgres.
  * OpenFilm / FilmGo → xfilm; drop GitHub and openfilm.dev jump links (they leave xfilm for the old site).
+ *
+ * Also inbound-rewrites hosted skill index fields (`via` / `repo`) so desktop Discover (hard-cut to
+ * `via: xfilm`) accepts rows still stored or mirrored from OpenFilm / FilmGo.
  */
 
 const GITHUB_HREF = /^https?:\/\/(?:www\.)?github\.com\b/i;
 const OPENFILM_SITE_HREF = /^https?:\/\/(?:www\.)?openfilm\.dev\b/i;
 const DROP_SITE_HREF = (href: string) => GITHUB_HREF.test(href) || OPENFILM_SITE_HREF.test(href);
+const LEGACY_VIA = new Set(['openfilm', 'filmgo']);
+const HOSTED_REPO = /^https?:\/\/(?:www\.)?(?:openfilm\.dev|xfilm\.dev)\/@([^/?#]+)/i;
 
 /**
  * Display copy: OpenFilm / openfilm / openflim / FilmGo / filmgo → xfilm.
@@ -17,6 +22,35 @@ export function rewriteBrandText(input: string): string {
     .replace(/openfilm(?!\.dev)/gi, 'xfilm')
     .replace(/filmgo/gi, 'xfilm');
 }
+
+/**
+ * Hosted community rows (skills + films) must advertise `via: xfilm` + `https://xfilm.dev/@owner`.
+ * Legacy OpenFilm / FilmGo values are rewritten on the way out of the API.
+ * GitHub-backed rows are left alone.
+ */
+export function rewriteHostedSkillFields(
+  entry: Record<string, unknown>,
+  owner?: string,
+): Record<string, unknown> {
+  const next = { ...entry };
+  const handle =
+    (typeof owner === 'string' && owner.trim()) ||
+    (typeof next.owner === 'string' && next.owner.trim()) ||
+    (typeof next.by === 'string' && next.by.trim()) ||
+    '';
+  if (!handle) return next;
+  const via = typeof next.via === 'string' ? next.via.trim().toLowerCase() : '';
+  const repo = typeof next.repo === 'string' ? next.repo : '';
+  if (/^https:\/\/github\.com\//i.test(repo)) return next;
+  if (LEGACY_VIA.has(via) || via === 'xfilm' || via === '' || HOSTED_REPO.test(repo)) {
+    next.via = 'xfilm';
+    next.repo = `https://xfilm.dev/@${handle}`;
+  }
+  return next;
+}
+
+/** @deprecated alias — same rewrite applies to films (`example`) and skills. */
+export const rewriteHostedEntryFields = rewriteHostedSkillFields;
 
 /** Remove markdown links that point at GitHub or openfilm.dev; tidy leftover separators and empty parentheses. */
 export function stripGithubMarkdownLinks(input: string): string {

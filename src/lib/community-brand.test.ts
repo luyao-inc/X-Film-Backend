@@ -1,6 +1,30 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { rewriteBrandText, rewriteTutorialDoc, rewriteTutorialMarkdown } from './community-brand.ts';
+import {
+  rewriteBrandText,
+  rewriteHostedSkillFields,
+  rewriteTutorialDoc,
+  rewriteTutorialMarkdown,
+} from './community-brand.ts';
+
+test('rewriteHostedSkillFields maps legacy via/repo to xfilm for Discover', () => {
+  assert.deepEqual(
+    rewriteHostedSkillFields({ via: 'openfilm', repo: 'https://openfilm.dev/@xfilm', name: 'beat-cut' }, 'xfilm'),
+    { via: 'xfilm', repo: 'https://xfilm.dev/@xfilm', name: 'beat-cut' },
+  );
+  assert.deepEqual(
+    rewriteHostedSkillFields({ via: 'filmgo', name: 'beat-cut', owner: 'xfilm' }),
+    { via: 'xfilm', repo: 'https://xfilm.dev/@xfilm', name: 'beat-cut', owner: 'xfilm' },
+  );
+  assert.deepEqual(
+    rewriteHostedSkillFields({ via: 'openfilm', name: 'one-prompt', title: 'One Prompt' }, 'xfilm'),
+    { via: 'xfilm', repo: 'https://xfilm.dev/@xfilm', name: 'one-prompt', title: 'One Prompt' },
+  );
+  assert.deepEqual(
+    rewriteHostedSkillFields({ repo: 'https://github.com/a/b', name: 'x', path: 'skills/x' }, 'xfilm'),
+    { repo: 'https://github.com/a/b', name: 'x', path: 'skills/x' },
+  );
+});
 
 test('rewriteBrandText maps OpenFilm / openfilm / openflim / FilmGo to xfilm without touching openfilm.dev', () => {
   assert.equal(rewriteBrandText('OpenFilm intro'), 'xfilm intro');
