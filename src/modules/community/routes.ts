@@ -1,6 +1,14 @@
 import { Hono } from 'hono';
 import { query } from '../../db/pool.ts';
 import { communityBlobUrl } from '../../lib/community-blobs.ts';
+import {
+  communityBlobResponse,
+  filmFilesFromPayload,
+  posterSha,
+  rewriteTutorialMedia,
+  shaFromMediaRef,
+} from '../../lib/community-media.ts';
+import { config } from '../../config.ts';
 import { id, now } from '../../lib/crypto.ts';
 import { rewriteHostedSkillFields } from '../../lib/community-brand.ts';
 import { HttpError, jsonError } from '../../lib/errors.ts';
@@ -9,12 +17,7 @@ import { optionalMember, requireApiKey } from '../auth/middleware.ts';
 export const communityRoutes = new Hono();
 
 const NAME_RE = /^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$/i;
-/* Import-only upstream for seed / optional film·tutorial proxy. Discover skills use local MinIO. */
-const MIRROR = (process.env.XFILM_COMMUNITY_MIRROR || '').replace(/\/+$/, '');
-function requireMirror() {
-  if (!MIRROR) throw new HttpError(503, 'Community mirror is not configured (set XFILM_COMMUNITY_MIRROR for import/proxy).');
-  return MIRROR;
-}
+/* Runtime Discover reads local Postgres + blobs. Upstream is import-only (seed). */
 
 async function catalogPayload(id: string) {
   const res = await query<{ payload: unknown }>(
@@ -55,6 +58,12 @@ function entryPayload(row: EntryRow) {
   /* Desktop Discover only accepts via=xfilm for hosted skills and films. */
   if (row.kind === 'skill' || row.kind === 'example') {
     base = rewriteHostedSkillFields(base, row.owner_name);
+  }
+  /* Playback must be served from this host; drop CDN hops left from import. */
+  if (row.kind === 'example' && base.playback && typeof base.playback === 'object') {
+    const playback = base.playback as Record<string, unknown>;
+    const ours = (url: unknown) => typeof url === 'string' && url.startsWith(config.publicUrl);
+    if (!ours(playback.master)) delete base.playback;
   }
   return base;
 }
@@ -208,74 +217,66 @@ communityRoutes.get('/v1/community/versions', async (c) => {
   });
 });
 
-/**
- * Film posters / tutorial covers: upstream answers with a short-lived 302 to the CDN.
- * Desktop builds these URLs against the local API (`hostedAddress`), so we mirror the hop.
- */
-async function mirrorRedirect(path: string) {
-  const base = requireMirror();
-  const res = await fetch(`${base}${path}`, {
-    redirect: 'manual',
-    signal: AbortSignal.timeout(30_000),
-  });
-  const location = res.headers.get('location');
-  if (res.status >= 300 && res.status < 400 && location) {
-    return new Response(null, { status: res.status, headers: { location } });
-  }
-  const body = await res.arrayBuffer();
-  return new Response(body, {
-    status: res.status,
-    headers: {
-      'content-type': res.headers.get('content-type') || 'application/octet-stream',
-      ...(res.headers.get('cache-control') ? { 'cache-control': res.headers.get('cache-control')! } : {}),
-    },
-  });
-}
-
-async function mirrorJson(path: string, timeoutMs = 60_000) {
-  const base = requireMirror();
-  const res = await fetch(`${base}${path}`, {
-    headers: { accept: 'application/json' },
-    signal: AbortSignal.timeout(timeoutMs),
-  });
-  const body = await res.text();
-  return new Response(body, {
-    status: res.status,
-    headers: { 'content-type': res.headers.get('content-type') || 'application/json' },
-  });
+async function loadEntry(kind: 'example' | 'tutorial', slug: string) {
+  const res = await query<{ payload: Record<string, unknown> | null; owner_name: string; slug: string }>(
+    `SELECT e.payload, e.slug, p.name AS owner_name
+     FROM community_entries e
+     JOIN community_profiles p ON p.member_id = e.owner_id
+     WHERE e.kind = $1 AND lower(e.slug) = lower($2)
+     LIMIT 1`,
+    [kind, slug],
+  );
+  return res.rows[0] ?? null;
 }
 
 communityRoutes.get('/v1/community/films/:owner/:name/poster', async (c) => {
-  const { owner, name } = c.req.param();
-  const src = await resolveSource('example', owner, name);
-  return mirrorRedirect(`/v1/community/films/${encodeURIComponent(src.owner)}/${encodeURIComponent(src.slug)}/poster`);
+  const { name } = c.req.param();
+  const row = await loadEntry('example', name);
+  if (!row) throw new HttpError(404, 'No such film is listed in the Community.');
+  const sha = posterSha(row.payload && typeof row.payload === 'object' ? row.payload : {});
+  if (!sha) throw new HttpError(404, 'Film has no poster');
+  return communityBlobResponse(sha, 'image/jpeg');
 });
 
 communityRoutes.get('/v1/community/films/:owner/:name', async (c) => {
-  const { owner, name } = c.req.param();
-  const src = await resolveSource('example', owner, name);
-  return mirrorJson(`/v1/community/films/${encodeURIComponent(src.owner)}/${encodeURIComponent(src.slug)}`);
+  const { name } = c.req.param();
+  const row = await loadEntry('example', name);
+  if (!row) throw new HttpError(404, 'No such film is listed in the Community.');
+  const payload = row.payload && typeof row.payload === 'object' ? { ...row.payload } : {};
+  const files = filmFilesFromPayload(payload);
+  if (!files.length) throw new HttpError(404, 'Film files are not stored on this service yet.');
+  const hosted = rewriteHostedSkillFields(payload, row.owner_name);
+  return c.json({
+    film: {
+      owner: row.owner_name,
+      name: row.slug,
+      title: hosted.title ?? row.slug,
+      about: hosted.description ?? hosted.about ?? '',
+      category: hosted.category ?? null,
+      duration: hosted.duration ?? null,
+      license: hosted.license ?? null,
+      parts: hosted.hosted && typeof hosted.hosted === 'object' ? (hosted.hosted as { parts?: unknown }).parts : hosted.parts,
+      manifest: hosted.hosted && typeof hosted.hosted === 'object' ? (hosted.hosted as { manifest?: unknown }).manifest : hosted.manifest,
+      files,
+      render: typeof hosted.render === 'string' ? hosted.render : null,
+    },
+  });
 });
 
 communityRoutes.get('/v1/community/tutorials/:owner/:name/cover', async (c) => {
-  const { owner, name } = c.req.param();
-  const local = await query<{ payload: Record<string, unknown> | null; source_owner: string | null; source_slug: string | null }>(
-    `SELECT e.payload, e.source_owner, e.source_slug
-     FROM community_entries e
-     WHERE e.kind = 'tutorial' AND lower(e.slug) = lower($1)
-     LIMIT 1`,
-    [name],
+  const { name } = c.req.param();
+  const row = await loadEntry('tutorial', name);
+  if (!row) throw new HttpError(404, 'Tutorial not found');
+  const payload = row.payload && typeof row.payload === 'object' ? row.payload : {};
+  const cover = typeof payload.cover === 'string' ? payload.cover.trim() : '';
+  if (!cover) throw new HttpError(404, 'Tutorial has no cover');
+  const sha = shaFromMediaRef(cover) ?? shaFromMediaRef(
+    Array.isArray(payload.pictures)
+      ? (payload.pictures as Array<{ path?: string; url?: string }>).find((p) => p.path === cover)?.url
+      : null,
   );
-  const row = local.rows[0];
-  const cover = row?.payload && typeof row.payload.cover === 'string' ? row.payload.cover.trim() : '';
-  // Prefer an absolute cover URL already stored with the document; otherwise hop via upstream CDN.
-  if (cover && /^https?:\/\//i.test(cover)) {
-    return c.redirect(cover, 302);
-  }
-  /* Text-only posts have no cover picture — do not mirror upstream only to 404. */
-  if (row && !cover) throw new HttpError(404, 'Tutorial has no cover');
-  const src = await resolveSource('tutorial', owner, name);
-  return mirrorRedirect(`/v1/community/tutorials/${encodeURIComponent(src.owner)}/${encodeURIComponent(src.slug)}/cover`);
+  if (!sha) throw new HttpError(404, 'Tutorial has no cover');
+  return communityBlobResponse(sha, 'image/jpeg');
 });
 
 communityRoutes.get('/v1/community/tutorials/:owner/:name', async (c) => {
@@ -315,8 +316,7 @@ communityRoutes.get('/v1/community/tutorials/:owner/:name', async (c) => {
       doc: payload.doc ?? undefined,
       type: payload.type,
       languages: payload.languages,
-      cover: payload.cover ?? null,
-      pictures: Array.isArray(payload.pictures) ? payload.pictures : [],
+      ...rewriteTutorialMedia(payload),
       film: payload.film ?? undefined,
       at: payload.at ?? new Date().toISOString(),
     },

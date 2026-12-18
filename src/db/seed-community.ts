@@ -13,8 +13,9 @@
 import { config } from '../config.ts';
 import { closeDb, exec, query } from './pool.ts';
 import { hashPassword, id, now, randomToken } from '../lib/crypto.ts';
-import { importCommunityBlob } from '../lib/community-blobs.ts';
+import { hasCommunityBlob, importCommunityBlob } from '../lib/community-blobs.ts';
 import { rewriteBrandText, rewriteTutorialDocument } from '../lib/community-brand.ts';
+import { posterSha, shaFromMediaRef } from '../lib/community-media.ts';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
@@ -319,41 +320,213 @@ async function upsertEntry(opts: {
   return true;
 }
 
-/** Pull skill file bytes into local MinIO from the import library host (by content hash). */
-export async function seedCommunityBlobs(opts: { force?: boolean } = {}) {
-  const rows = await query<{ payload: unknown }>(
-    `SELECT payload FROM community_entries WHERE kind = 'skill'`,
-  );
-  const hashes = new Set<string>();
-  for (const row of rows.rows) {
+type BlobJob = { sha: string; urls: string[] };
+
+async function importBlobAny(sha: string, urls: string[], force?: boolean): Promise<'stored' | 'exists' | 'failed'> {
+  if (!force && (await hasCommunityBlob(sha))) return 'exists';
+  for (const url of urls) {
+    const result = await importCommunityBlob(sha, url, { force: true });
+    if (result !== 'failed') return result;
+  }
+  return 'failed';
+}
+
+function blobUrls(sha: string, extra: string[] = []) {
+  return [...new Set([`${LIBRARY_MIRROR}/community/v1/blobs/${sha}`, `${MIRROR}/library/community/v1/blobs/${sha}`, ...extra.filter(Boolean)])];
+}
+
+async function collectBlobJobs(opts: { pictures?: boolean; videos?: boolean; library?: boolean; films?: boolean } = { pictures: true }) {
+  const jobs = new Map<string, BlobJob>();
+  const add = (sha: string | null, extra: string[] = []) => {
+    if (!sha) return;
+    const prev = jobs.get(sha);
+    jobs.set(sha, { sha, urls: blobUrls(sha, [...(prev?.urls ?? []), ...extra]) });
+  };
+
+  const skills = await query<{ payload: unknown }>(`SELECT payload FROM community_entries WHERE kind = 'skill'`);
+  for (const row of skills.rows) {
     const payload = row.payload && typeof row.payload === 'object' ? (row.payload as Json) : {};
     const files = Array.isArray(payload.files) ? payload.files : [];
     for (const raw of files) {
       if (!raw || typeof raw !== 'object') continue;
       const sha = String((raw as Json).sha256 || '').toLowerCase();
-      if (/^[a-f0-9]{64}$/.test(sha)) hashes.add(sha);
+      if (/^[a-f0-9]{64}$/.test(sha)) add(sha);
     }
   }
+
+  if (opts.pictures !== false) {
+    const examples = await query<{ payload: unknown; source_owner: string | null; source_slug: string | null; slug: string }>(
+      `SELECT payload, source_owner, source_slug, slug FROM community_entries WHERE kind = 'example'`,
+    );
+    for (const row of examples.rows) {
+      const payload = row.payload && typeof row.payload === 'object' ? (row.payload as Json) : {};
+      const sha = posterSha(payload);
+      const owner = row.source_owner || 'openfilm';
+      const slug = row.source_slug || row.slug;
+      add(sha, sha ? [
+        `https://assets.openfilm.dev/films/${owner}/${slug}/picture-${sha}.jpg`,
+        `${MIRROR}/v1/community/films/${encodeURIComponent(owner)}/${encodeURIComponent(slug)}/poster`,
+      ] : []);
+    }
+
+    const tutorials = await query<{ payload: unknown }>(`SELECT payload FROM community_entries WHERE kind = 'tutorial'`);
+    for (const row of tutorials.rows) {
+      const payload = row.payload && typeof row.payload === 'object' ? (row.payload as Json) : {};
+      const cover = typeof payload.cover === 'string' ? payload.cover : '';
+      add(shaFromMediaRef(cover), cover ? [cover] : []);
+      const pictures = Array.isArray(payload.pictures) ? payload.pictures : [];
+      for (const raw of pictures) {
+        if (!raw || typeof raw !== 'object') continue;
+        const pic = raw as Json;
+        const url = typeof pic.url === 'string' ? pic.url : '';
+        const path = typeof pic.path === 'string' ? pic.path : '';
+        const video = /\.(mp4|webm|mov)(\?|$)/i.test(url) || /\.(mp4|webm|mov)$/i.test(path);
+        if (video && !opts.videos) continue;
+        add(shaFromMediaRef(url) || shaFromMediaRef(path), url ? [url] : []);
+      }
+    }
+  }
+
+  if (opts.library) {
+    const shards = await query<{ payload: string }>(`SELECT payload FROM community_library_shards`);
+    for (const row of shards.rows) {
+      try {
+        const shard = JSON.parse(row.payload) as Json;
+        const items = Array.isArray(shard.items) ? shard.items : [];
+        for (const item of items) {
+          if (!item || typeof item !== 'object') continue;
+          const files = (item as Json).files;
+          if (!files || typeof files !== 'object') continue;
+          for (const file of Object.values(files as Record<string, Json>)) {
+            const sha = String(file?.sha256 || '').toLowerCase();
+            if (/^[a-f0-9]{64}$/.test(sha)) add(sha);
+          }
+        }
+      } catch {
+        /* skip a broken shard */
+      }
+    }
+  }
+
+  if (opts.films) {
+    const examples = await query<{ payload: unknown }>(`SELECT payload FROM community_entries WHERE kind = 'example'`);
+    for (const row of examples.rows) {
+      const payload = row.payload && typeof row.payload === 'object' ? (row.payload as Json) : {};
+      const files = Array.isArray(payload.files) ? payload.files : [];
+      for (const raw of files) {
+        if (!raw || typeof raw !== 'object') continue;
+        const sha = String((raw as Json).sha256 || '').toLowerCase();
+        if (/^[a-f0-9]{64}$/.test(sha)) add(sha);
+      }
+    }
+  }
+
+  return [...jobs.values()];
+}
+
+/** Pull community bytes into local storage. Runtime never fetches these from upstream. */
+export async function seedCommunityBlobs(opts: { force?: boolean; library?: boolean; films?: boolean; videos?: boolean } = {}) {
+  const list = await collectBlobJobs({
+    pictures: true,
+    videos: Boolean(opts.videos || opts.library || opts.films),
+    library: Boolean(opts.library),
+    films: Boolean(opts.films),
+  });
   let stored = 0;
   let exists = 0;
   let failed = 0;
-  const list = [...hashes];
-  console.log(`[seed-community] importing ${list.length} skill blobs into MinIO from ${LIBRARY_MIRROR} …`);
+  console.log(`[seed-community] importing ${list.length} community blobs into local storage …`);
   const queue = [...list];
   const worker = async () => {
     for (;;) {
-      const sha = queue.shift();
-      if (!sha) return;
-      const url = `${LIBRARY_MIRROR}/community/v1/blobs/${sha}`;
-      const result = await importCommunityBlob(sha, url, { force: opts.force });
+      const job = queue.shift();
+      if (!job) return;
+      const result = await importBlobAny(job.sha, job.urls, opts.force);
       if (result === 'stored') stored += 1;
       else if (result === 'exists') exists += 1;
       else failed += 1;
     }
   };
   await Promise.all(Array.from({ length: Math.min(6, list.length || 1) }, () => worker()));
-  console.log(`[seed-community] skill blobs stored=${stored} exists=${exists} failed=${failed}`);
+  console.log(`[seed-community] community blobs stored=${stored} exists=${exists} failed=${failed}`);
   return { total: list.length, stored, exists, failed };
+}
+
+/** Copy each film's file list onto its local entry so GET /films can be served without upstream. */
+export async function importFilmManifests() {
+  const rows = await query<{
+    id: string;
+    slug: string;
+    payload: Json;
+    source_owner: string | null;
+    source_slug: string | null;
+  }>(
+    `SELECT id, slug, payload, source_owner, source_slug FROM community_entries WHERE kind = 'example'`,
+  );
+  let ok = 0;
+  let skipped = 0;
+  let failed = 0;
+  for (const row of rows.rows) {
+    const payload = row.payload && typeof row.payload === 'object' ? { ...row.payload } : {};
+    if (Array.isArray(payload.files) && payload.files.length) {
+      skipped += 1;
+      continue;
+    }
+    const owner = row.source_owner || 'openfilm';
+    const slug = row.source_slug || row.slug;
+    try {
+      const raw = (await fetchJson(`/v1/community/films/${encodeURIComponent(owner)}/${encodeURIComponent(slug)}`)) as Json;
+      const film = raw.film && typeof raw.film === 'object' ? (raw.film as Json) : raw;
+      const files = Array.isArray(film.files)
+        ? (film.files as Json[]).flatMap((f) => {
+            const path = typeof f.path === 'string' ? f.path : '';
+            const sha256 = typeof f.sha256 === 'string' ? f.sha256.toLowerCase() : '';
+            const bytes = typeof f.bytes === 'number' ? f.bytes : NaN;
+            if (!path || !/^[a-f0-9]{64}$/.test(sha256) || !Number.isFinite(bytes)) return [];
+            return [{ path, bytes, sha256 }];
+          })
+        : [];
+      if (!files.length) {
+        failed += 1;
+        continue;
+      }
+      payload.files = files;
+      if (typeof film.render === 'string') payload.render = film.render;
+      await query(`UPDATE community_entries SET payload = $2::jsonb, updated_at = $3 WHERE id = $1`, [
+        row.id,
+        JSON.stringify(payload),
+        now(),
+      ]);
+      ok += 1;
+    } catch (e) {
+      failed += 1;
+      console.warn(`[seed-community] film manifest ${row.slug} failed: ${(e as Error).message}`);
+    }
+  }
+  console.log(`[seed-community] film manifests ok=${ok} skipped=${skipped} failed=${failed}`);
+  return { ok, skipped, failed, total: rows.rows.length };
+}
+
+/** After the API is up: library media and film files, which are too large to block boot. */
+export async function fillCommunityMedia() {
+  const marked = await query<{ payload: unknown }>(`SELECT payload FROM community_catalog WHERE id = 'media-fill'`);
+  const prev = marked.rows[0]?.payload;
+  if (prev && typeof prev === 'object' && (prev as Json).ok === true) {
+    console.log('[seed-community] media fill already complete');
+    return prev;
+  }
+  await importFilmManifests();
+  const blobs = await seedCommunityBlobs({ library: true, films: true });
+  const result = { ok: blobs.failed === 0, ...blobs, at: new Date().toISOString() };
+  if (result.ok) {
+    await query(
+      `INSERT INTO community_catalog (id, payload, source, updated_at)
+       VALUES ('media-fill', $1::jsonb, 'local', $2)
+       ON CONFLICT (id) DO UPDATE SET payload = EXCLUDED.payload, updated_at = EXCLUDED.updated_at`,
+      [JSON.stringify(result), Date.now()],
+    );
+  }
+  return result;
 }
 
 export async function seedCommunity(opts: { force?: boolean } = {}) {
@@ -642,15 +815,21 @@ if (process.argv[1]?.includes('seed-community')) {
   const force = process.argv.includes('--force');
   const docsOnly = process.argv.includes('--docs-only');
   const blobsOnly = process.argv.includes('--blobs-only');
+  const fill = process.argv.includes('--fill-media');
   const run = docsOnly
     ? async () => {
         await ensureSchema();
         return importTutorialDocuments();
       }
-    : blobsOnly
+    : fill
       ? async () => {
           await ensureSchema();
-          return seedCommunityBlobs({ force });
+          return fillCommunityMedia();
+        }
+      : blobsOnly
+      ? async () => {
+          await ensureSchema();
+          return seedCommunityBlobs({ force, library: true, films: true });
         }
       : async () => seedCommunity({ force });
   run()

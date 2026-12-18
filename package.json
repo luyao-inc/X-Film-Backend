@@ -9,6 +9,8 @@
     "db:migrate": "tsx src/db/migrate.ts",
     "db:seed-community": "tsx src/db/seed-community.ts",
     "db:import-tutorial-docs": "tsx src/db/seed-community.ts --docs-only",
+    "db:fill-community-media": "tsx src/db/seed-community.ts --fill-media",
+    "test": "tsx --test src/lib/community-brand.test.ts src/lib/community-media.test.ts",
     "sync:providers": "node scripts/sync-provider-catalog.mjs",
     "typecheck": "tsc --noEmit"
   },

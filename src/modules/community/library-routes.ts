@@ -1,6 +1,6 @@
 import { Hono } from 'hono';
 import { query } from '../../db/pool.ts';
-import { readCommunityBlob } from '../../lib/community-blobs.ts';
+import { communityBlobResponse } from '../../lib/community-media.ts';
 import { HttpError } from '../../lib/errors.ts';
 
 /**
@@ -43,18 +43,7 @@ libraryRoutes.get('/library/community/v2/shards/:file', async (c) => {
 libraryRoutes.get('/library/community/v1/blobs/:sha', async (c) => {
   const sha = c.req.param('sha').toLowerCase();
   if (!/^[a-f0-9]{64}$/.test(sha)) throw new HttpError(400, 'Invalid blob id');
-  try {
-    const body = await readCommunityBlob(sha);
-    return new Response(body, {
-      status: 200,
-      headers: {
-        'content-type': 'application/octet-stream',
-        'cache-control': 'public, max-age=31536000, immutable',
-      },
-    });
-  } catch {
-    throw new HttpError(404, 'Blob not found');
-  }
+  return communityBlobResponse(sha);
 });
 
 /** v1 catalog fallback: empty — desktop prefers v2. */
